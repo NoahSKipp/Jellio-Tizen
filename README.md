@@ -5,11 +5,11 @@
 <h1 align="center">Jellio for Samsung Tizen</h1>
 
 <p align="center">
-  The Samsung Tizen Smart TV client for Jellio, matched 1:1 to Jellio TV (v1.7.0)<br>
+  The Samsung Tizen Smart TV client for Jellio<br>
   for 2018 and newer Samsung TVs (Tizen 4.0+).
 </p>
 
-## Features (v1.7.0 Parity)
+## Features
 
 - **Dual-engine hardware playback**: native Samsung `AVPlay` transparent video plane
   pipeline for 4K, HDR10, Dolby Vision, and multi-channel audio passthrough, with

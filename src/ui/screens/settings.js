@@ -1113,7 +1113,7 @@ export class SettingsScreen {
 
     this._addButtonRow(aboutSec, {
       label: "View What's New Changelog",
-      description: 'Inspect v1.7.0 and previous release notes',
+      description: `Inspect v${APP_VERSION} and previous release notes`,
       valueText: 'Open',
       onClick: () => {
         const pop = new ChangelogPopup({ release: CURRENT_CHANGELOG });

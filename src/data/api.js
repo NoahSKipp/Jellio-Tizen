@@ -20,7 +20,7 @@ export const SHOWCASE_FIELDS = 'Overview,Genres,ProductionYear,RunTimeTicks,Prem
 
 const CLIENT_NAME = 'Jellio Tizen';
 const DEVICE_NAME = 'Samsung Smart TV';
-export const APP_VERSION = '1.7.0';
+export const APP_VERSION = '0.1.0';
 
 export class TtlCache {
   constructor() {
