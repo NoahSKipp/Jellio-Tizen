@@ -77,7 +77,7 @@ export function renderHomeItemShowcase(item, info = null) {
     ? (details.SeriesName || (series && series.Name) || details.Name || '')
     : (details.Name || '');
 
-  const logoCandidates = posterLogoCandidates(details, 600, series);
+  const logoCandidates = posterLogoCandidates(details, 1200, series);
   if (logoCandidates.length > 0) {
     const logoImg = document.createElement('img');
     logoImg.className = 'jellio-showcase-logo';

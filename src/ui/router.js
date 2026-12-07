@@ -32,7 +32,7 @@ export const Route = {
     return {
       name: RouteName.LIBRARY_TAB,
       libraryId: String(libraryId),
-      name: String(name || ''),
+      libraryName: String(name || ''),
       collectionType: collectionType ? String(collectionType) : null,
     };
   },
@@ -46,7 +46,7 @@ export const Route = {
     return { name: RouteName.PERSON, personId: String(personId) };
   },
   Service(name) {
-    return { name: RouteName.SERVICE, name: String(name) };
+    return { name: RouteName.SERVICE, serviceName: String(name || '') };
   },
   Player(itemId, mediaSourceId = null, startPositionTicks = null) {
     return {
@@ -80,13 +80,13 @@ export function routesEqual(a, b) {
     case RouteName.PROFILE:
       return a.userId === b.userId;
     case RouteName.LIBRARY_TAB:
-      return a.libraryId === b.libraryId && a.name === b.name;
+      return a.libraryId === b.libraryId && a.libraryName === b.libraryName;
     case RouteName.DETAIL:
       return a.itemId === b.itemId;
     case RouteName.PERSON:
       return a.personId === b.personId;
     case RouteName.SERVICE:
-      return a.name === b.name;
+      return a.serviceName === b.serviceName;
     case RouteName.PLAYER:
       return a.itemId === b.itemId && a.mediaSourceId === b.mediaSourceId;
     case RouteName.LIVE_PLAYER:

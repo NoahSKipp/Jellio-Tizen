@@ -77,6 +77,14 @@ export class AvplayAdapter {
 
   loadStream(url, startMs = 0, opts = {}) {
     this.destroy();
+    if (typeof document !== 'undefined') {
+      if (document.documentElement && document.documentElement.classList) {
+        document.documentElement.classList.add('jellio-playback-mode');
+      }
+      if (document.body && document.body.classList) {
+        document.body.classList.add('jellio-playback-mode');
+      }
+    }
     this.url = url;
     this.state = PlayState.LOADING;
     this.emit('statechange', this.state);
@@ -88,6 +96,13 @@ export class AvplayAdapter {
       if (typeof this.mountEl.removeAttribute === 'function') {
         this.mountEl.removeAttribute('aria-hidden');
       }
+    }
+
+    if (this.avplayEl && this.avplayEl.style) {
+      this.avplayEl.style.display = this.engineType === EngineType.AVPLAY ? 'block' : 'none';
+    }
+    if (this.html5El && this.html5El.style) {
+      this.html5El.style.display = this.engineType === EngineType.HTML5 ? 'block' : 'none';
     }
 
     if (this.engineType === EngineType.AVPLAY) {
@@ -531,6 +546,22 @@ export class AvplayAdapter {
         this.html5El.removeAttribute('src');
         this.html5El.load();
       } catch (_) {}
+    }
+
+    if (this.html5El && this.html5El.style) {
+      this.html5El.style.display = 'none';
+    }
+    if (this.avplayEl && this.avplayEl.style) {
+      this.avplayEl.style.display = 'none';
+    }
+
+    if (typeof document !== 'undefined') {
+      if (document.documentElement && document.documentElement.classList) {
+        document.documentElement.classList.remove('jellio-playback-mode');
+      }
+      if (document.body && document.body.classList) {
+        document.body.classList.remove('jellio-playback-mode');
+      }
     }
 
     if (this.mountEl) {

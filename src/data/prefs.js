@@ -6,9 +6,12 @@ const KEYS = {
   // Display
   OVERSCAN: 'jellio_overscan_percent',
   UI_SCALE: 'jellio_ui_scale',
+  INTERFACE_SCALE_PERCENT: 'jellio_interface_scale_percent',
   SHOW_CLOCK: 'jellio_show_clock',
   CLOCK_USE_24H: 'jellio_clock_24h',
+  SHOW_NOW_PLAYING_PILL: 'jellio_show_now_playing_pill',
   REDUCE_MOTION: 'jellio_reduce_motion',
+  MOTION_PREFERENCE: 'jellio_motion_preference',
   SEASONAL_EFFECTS: 'jellio_seasonal_effects',
 
   // Player
@@ -19,7 +22,17 @@ const KEYS = {
   UP_NEXT_COUNTDOWN: 'jellio_up_next_countdown',
   SUBTITLE_SIZE: 'jellio_subtitle_size',
   SUBTITLE_BACKGROUND: 'jellio_subtitle_background',
+  SUBTITLE_COLOR: 'jellio_subtitle_color',
+  SUBTITLE_EDGE: 'jellio_subtitle_edge',
+  SUBTITLE_POSITION: 'jellio_subtitle_position',
   SUBTITLE_LOOK: 'jellio_subtitle_look',
+  SUBTITLE_SYNC_MAP: 'jellio_subtitle_sync_offsets',
+  AUDIO_DELAY_MS: 'jellio_audio_delay_ms',
+  DIALOGUE_BOOST: 'jellio_dialogue_boost',
+  AUDIO_PASSTHROUGH: 'jellio_audio_passthrough',
+  PREBUFFER_STREAMS: 'jellio_prebuffer_streams',
+  BUFFER_SWITCH_PROMPT: 'jellio_buffer_switch_prompt',
+  REMOVE_WATCHLIST_WATCHED: 'jellio_remove_watchlist_watched',
   AUDIO_LANGUAGE: 'jellio_audio_language_pref',
   SUBTITLE_LANGUAGE: 'jellio_subtitle_language_pref',
   REMEMBERED_SOURCES_MAP: 'jellio_remembered_sources',
@@ -29,10 +42,15 @@ const KEYS = {
   QUICK_HUB_BUTTON: 'jellio_quick_hub_button',
   QUICK_HUB_TRIGGER: 'jellio_quick_hub_trigger',
   QUICK_HUB_CUSTOM_KEY: 'jellio_quick_hub_custom_key_code',
+  QUICK_HUB_CUSTOM_KEY_LABEL: 'jellio_quick_hub_custom_key_label',
 
-  // Home
+  // Home & Recommendations & Community
   HOME_ROW_ORDER: 'jellio_home_row_order',
   HOME_HIDDEN_ROWS: 'jellio_home_hidden_rows',
+  COMMUNITY_ROW_ENABLED: 'jellio_community_row_enabled',
+  COMMUNITY_EXCLUDED_USERS: 'jellio_community_excluded_users',
+  REC_SELECTED_GENRES: 'jellio_rec_selected_genres',
+  REC_CUSTOM_GENRES: 'jellio_rec_custom_genres',
 
   // Onboarding & Changelog
   ONBOARDING_DONE_PREFIX: 'jellio_onboarding_done_',
@@ -50,12 +68,39 @@ export const DisplayPreferences = {
     writeString(KEYS.OVERSCAN, String(clamped));
   },
 
+  getInterfaceScalePercent() {
+    const explicit = readString(KEYS.INTERFACE_SCALE_PERCENT, null);
+    if (explicit !== null) {
+      const p = parseInt(explicit, 10);
+      if (p === 80 || p === 90 || p === 100) return p;
+    }
+    const legacy = parseFloat(readString(KEYS.UI_SCALE, '1.0'));
+    if (!isNaN(legacy)) {
+      if (legacy <= 0.85) return 80;
+      if (legacy <= 0.95) return 90;
+    }
+    return 100;
+  },
+  setInterfaceScalePercent(percent) {
+    const allowed = [100, 90, 80].includes(Number(percent)) ? Number(percent) : 100;
+    writeString(KEYS.INTERFACE_SCALE_PERCENT, String(allowed));
+    writeString(KEYS.UI_SCALE, (allowed / 100).toFixed(2));
+  },
+
   getUiScale() {
-    const val = parseFloat(readString(KEYS.UI_SCALE, '1.0'));
-    return isNaN(val) ? 1.0 : val;
+    const explicit = readString(KEYS.UI_SCALE, null);
+    if (explicit !== null) {
+      const val = parseFloat(explicit);
+      if (!isNaN(val)) return val;
+    }
+    return this.getInterfaceScalePercent() / 100;
   },
   setUiScale(scale) {
-    writeString(KEYS.UI_SCALE, String(scale));
+    const num = parseFloat(scale);
+    const valid = isNaN(num) ? 1.0 : num;
+    writeString(KEYS.UI_SCALE, String(valid));
+    const pct = valid <= 0.85 ? 80 : valid <= 0.95 ? 90 : 100;
+    writeString(KEYS.INTERFACE_SCALE_PERCENT, String(pct));
   },
 
   getShowClock() {
@@ -74,11 +119,50 @@ export const DisplayPreferences = {
     writeString(KEYS.CLOCK_USE_24H, String(Boolean(use24h)));
   },
 
+  getClockStyle() {
+    if (!this.getShowClock()) return 'off';
+    return this.getClockUse24h() ? '24h' : '12h';
+  },
+  setClockStyle(style) {
+    if (style === 'off') {
+      this.setShowClock(false);
+    } else if (style === '24h') {
+      this.setShowClock(true);
+      this.setClockUse24h(true);
+    } else {
+      this.setShowClock(true);
+      this.setClockUse24h(false);
+    }
+  },
+
+  getShowNowPlayingPill() {
+    return readString(KEYS.SHOW_NOW_PLAYING_PILL, 'true') !== 'false';
+  },
+  setShowNowPlayingPill(show) {
+    writeString(KEYS.SHOW_NOW_PLAYING_PILL, String(Boolean(show)));
+  },
+
   getReduceMotion() {
     return readString(KEYS.REDUCE_MOTION, 'false') === 'true';
   },
   setReduceMotion(reduce) {
     writeString(KEYS.REDUCE_MOTION, String(Boolean(reduce)));
+  },
+
+  getMotionPreference() {
+    const pref = readString(KEYS.MOTION_PREFERENCE, null);
+    if (pref && ['auto', 'full', 'reduced', 'still', 'off'].includes(pref)) {
+      return pref;
+    }
+    if (!this.getSeasonalEffects()) return 'off';
+    if (this.getReduceMotion()) return 'reduced';
+    return 'auto';
+  },
+  setMotionPreference(mode) {
+    const clean = ['auto', 'full', 'reduced', 'still', 'off'].includes(mode) ? mode : 'auto';
+    writeString(KEYS.MOTION_PREFERENCE, clean);
+    this.setSeasonalEffects(clean !== 'off');
+    this.setReduceMotion(clean === 'reduced' || clean === 'still');
   },
 
   getSeasonalEffects() {
@@ -92,9 +176,13 @@ export const DisplayPreferences = {
     return {
       overscanPercent: this.getOverscanPercent(),
       uiScale: this.getUiScale(),
+      interfaceScalePercent: this.getInterfaceScalePercent(),
       showClock: this.getShowClock(),
       clockUse24h: this.getClockUse24h(),
+      clockStyle: this.getClockStyle(),
+      showNowPlayingPill: this.getShowNowPlayingPill(),
       reduceMotion: this.getReduceMotion(),
+      motionPreference: this.getMotionPreference(),
       seasonalEffects: this.getSeasonalEffects(),
     };
   },
@@ -102,6 +190,7 @@ export const DisplayPreferences = {
 
 // --- Player Preferences ---
 const REMEMBER_TTL_MS = 4 * 24 * 60 * 60 * 1000;
+const SUBTITLE_SYNC_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 export const PlayerPrefs = {
   getPreferReadySources() {
@@ -176,11 +265,128 @@ export const PlayerPrefs = {
     writeString(KEYS.SUBTITLE_BACKGROUND, bg || 'none');
   },
 
+  getSubtitleColor() {
+    return readString(KEYS.SUBTITLE_COLOR, 'white');
+  },
+  setSubtitleColor(color) {
+    writeString(KEYS.SUBTITLE_COLOR, color || 'white');
+  },
+
+  getSubtitleEdge() {
+    return readString(KEYS.SUBTITLE_EDGE, 'shadow');
+  },
+  setSubtitleEdge(edge) {
+    writeString(KEYS.SUBTITLE_EDGE, edge || 'shadow');
+  },
+
+  getSubtitlePosition() {
+    return readString(KEYS.SUBTITLE_POSITION, 'bottom');
+  },
+  setSubtitlePosition(pos) {
+    writeString(KEYS.SUBTITLE_POSITION, pos || 'bottom');
+  },
+
   getSubtitleLook() {
     return readString(KEYS.SUBTITLE_LOOK, 'clean');
   },
   setSubtitleLook(look) {
-    writeString(KEYS.SUBTITLE_LOOK, look || 'clean');
+    const clean = look || 'clean';
+    writeString(KEYS.SUBTITLE_LOOK, clean);
+    if (clean === 'classic') {
+      this.setSubtitleBackground('dim');
+      this.setSubtitleColor('white');
+      this.setSubtitleEdge('none');
+    } else if (clean === 'cinema') {
+      this.setSubtitleBackground('none');
+      this.setSubtitleColor('yellow');
+      this.setSubtitleEdge('outline');
+    } else {
+      this.setSubtitleBackground('none');
+      this.setSubtitleColor('white');
+      this.setSubtitleEdge('shadow');
+    }
+  },
+
+  getSubtitleStyle() {
+    return {
+      size: this.getSubtitleSize(),
+      background: this.getSubtitleBackground(),
+      color: this.getSubtitleColor(),
+      edge: this.getSubtitleEdge(),
+      position: this.getSubtitlePosition(),
+      look: this.getSubtitleLook(),
+    };
+  },
+
+  getSubtitleOffsetMs(itemId) {
+    if (!itemId) return 0;
+    const map = readJson(KEYS.SUBTITLE_SYNC_MAP, {});
+    const entry = map[String(itemId)];
+    if (!entry || typeof entry.offsetMs !== 'number') return 0;
+    if (entry.timestampMs && Date.now() - entry.timestampMs > SUBTITLE_SYNC_TTL_MS) return 0;
+    return entry.offsetMs;
+  },
+  setSubtitleOffsetMs(itemId, offsetMs) {
+    if (!itemId) return;
+    const clamped = Math.max(-30000, Math.min(30000, Math.round(Number(offsetMs) || 0)));
+    const now = Date.now();
+    const map = readJson(KEYS.SUBTITLE_SYNC_MAP, {});
+    const cleanMap = {};
+    for (const [id, entry] of Object.entries(map)) {
+      if (entry && (!entry.timestampMs || now - entry.timestampMs <= SUBTITLE_SYNC_TTL_MS)) {
+        cleanMap[id] = entry;
+      }
+    }
+    if (clamped === 0) {
+      delete cleanMap[String(itemId)];
+    } else {
+      cleanMap[String(itemId)] = { offsetMs: clamped, timestampMs: now };
+    }
+    writeJson(KEYS.SUBTITLE_SYNC_MAP, cleanMap);
+  },
+
+  getAudioDelayMs() {
+    const v = parseInt(readString(KEYS.AUDIO_DELAY_MS, '0'), 10);
+    return isNaN(v) ? 0 : Math.max(-5000, Math.min(5000, v));
+  },
+  setAudioDelayMs(ms) {
+    const clamped = Math.max(-5000, Math.min(5000, Math.round(Number(ms) || 0)));
+    writeString(KEYS.AUDIO_DELAY_MS, String(clamped));
+  },
+
+  getDialogueBoost() {
+    return readString(KEYS.DIALOGUE_BOOST, 'false') === 'true';
+  },
+  setDialogueBoost(enabled) {
+    writeString(KEYS.DIALOGUE_BOOST, String(Boolean(enabled)));
+  },
+
+  getAudioPassthrough() {
+    return readString(KEYS.AUDIO_PASSTHROUGH, 'true') !== 'false';
+  },
+  setAudioPassthrough(enabled) {
+    writeString(KEYS.AUDIO_PASSTHROUGH, String(Boolean(enabled)));
+  },
+
+  getPrebuffer() {
+    return readString(KEYS.PREBUFFER_STREAMS, 'true') !== 'false';
+  },
+  setPrebuffer(enabled) {
+    writeString(KEYS.PREBUFFER_STREAMS, String(Boolean(enabled)));
+  },
+
+  getBufferSwitch() {
+    return readString(KEYS.BUFFER_SWITCH_PROMPT, 'true') !== 'false';
+  },
+  setBufferSwitch(enabled) {
+    writeString(KEYS.BUFFER_SWITCH_PROMPT, String(Boolean(enabled)));
+  },
+
+  getRemoveFromWatchlistAfterWatching() {
+    return readString(KEYS.REMOVE_WATCHLIST_WATCHED, 'false') === 'true';
+  },
+  setRemoveFromWatchlistAfterWatching(enabled) {
+    writeString(KEYS.REMOVE_WATCHLIST_WATCHED, String(Boolean(enabled)));
   },
 
   getAudioLanguage() {
@@ -208,7 +414,16 @@ export const PlayerPrefs = {
       upNextCountdownSeconds: this.getUpNextCountdownSeconds(),
       subtitleSize: this.getSubtitleSize(),
       subtitleBackground: this.getSubtitleBackground(),
+      subtitleColor: this.getSubtitleColor(),
+      subtitleEdge: this.getSubtitleEdge(),
+      subtitlePosition: this.getSubtitlePosition(),
       subtitleLook: this.getSubtitleLook(),
+      audioDelayMs: this.getAudioDelayMs(),
+      dialogueBoost: this.getDialogueBoost(),
+      audioPassthrough: this.getAudioPassthrough(),
+      prebuffer: this.getPrebuffer(),
+      bufferSwitch: this.getBufferSwitch(),
+      removeFromWatchlistAfterWatching: this.getRemoveFromWatchlistAfterWatching(),
       audioLanguage: this.getAudioLanguage(),
       subtitleLanguage: this.getSubtitleLanguage(),
     };
@@ -247,13 +462,56 @@ export const QuickHubPrefs = {
     else writeString(KEYS.QUICK_HUB_CUSTOM_KEY, String(code));
   },
 
+  getCustomKeyLabel() {
+    return readString(KEYS.QUICK_HUB_CUSTOM_KEY_LABEL, '');
+  },
+  setCustomKeyLabel(label) {
+    if (!label) remove(KEYS.QUICK_HUB_CUSTOM_KEY_LABEL);
+    else writeString(KEYS.QUICK_HUB_CUSTOM_KEY_LABEL, String(label));
+  },
+
   getAll() {
     return {
       showPill: this.getShowPill(),
       button: this.getButton(),
       trigger: this.getTrigger(),
       customKeyCode: this.getCustomKeyCode(),
+      customKeyLabel: this.getCustomKeyLabel(),
     };
+  },
+};
+
+// --- Community & Recommendations Preferences ---
+export const CommunityPrefs = {
+  getEnabled() {
+    return readString(KEYS.COMMUNITY_ROW_ENABLED, 'true') !== 'false';
+  },
+  setEnabled(enabled) {
+    writeString(KEYS.COMMUNITY_ROW_ENABLED, String(Boolean(enabled)));
+  },
+  getExcludedUserIds() {
+    const arr = readJson(KEYS.COMMUNITY_EXCLUDED_USERS, []);
+    return Array.isArray(arr) ? arr : [];
+  },
+  setExcludedUserIds(ids) {
+    writeJson(KEYS.COMMUNITY_EXCLUDED_USERS, Array.isArray(ids) ? ids : []);
+  },
+};
+
+export const RecommendationPrefs = {
+  getSelectedGenres() {
+    const arr = readJson(KEYS.REC_SELECTED_GENRES, []);
+    return Array.isArray(arr) ? arr : [];
+  },
+  setSelectedGenres(genres) {
+    writeJson(KEYS.REC_SELECTED_GENRES, Array.isArray(genres) ? genres : []);
+  },
+  getCustomGenres() {
+    const arr = readJson(KEYS.REC_CUSTOM_GENRES, []);
+    return Array.isArray(arr) ? arr : [];
+  },
+  setCustomGenres(genres) {
+    writeJson(KEYS.REC_CUSTOM_GENRES, Array.isArray(genres) ? genres : []);
   },
 };
 

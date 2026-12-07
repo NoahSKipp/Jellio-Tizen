@@ -1,640 +1,1138 @@
-// Full 10-foot TV playback orchestrator screen.
-import { AvplayAdapter, PlayState } from '../../player/avplayAdapter.js';
+/**
+ * Fullscreen Video Player Screen
+ * Port of Jellio-TV PlayerScreen.kt / PlayerViewModel.kt / PlayerSurface.kt:
+ * - AVPlay & HTML5 hardware plane transparency (`jellio-playback-mode`)
+ * - Client-side SRT/VTT/ASS & AVPlay subtitle renderer with live sync offset & styling
+ * - SeekWatch recovery (missed initial seek + spontaneous backward jump restoration)
+ * - Accelerated hold-to-seek on LEFT/RIGHT keys
+ * - 1-hour PausedTooLong auto-exit + LocalPaused Now Playing handoff
+ * - `/Jellio/segments/{id}` + chapter fallback skip prompts + Auto-Skip Intro
+ * - BufferWatch auto-switch / failover via `failoverSources.js` & `streamLanguage.js`
+ * - Preloaded TMDB + Similar End Screen ("More Like This") + Watchlist Auto-Remove
+ * - SideDrawers (Episodes, Streams, Subtitles, Audio + Dialogue Boost, Sleep, Group Watch Reactions)
+ * - Single RemoteInputEngine key router via handleRemoteKey(normalizedKey)
+ */
+import {
+  getItem, getPlaybackInfo, getSeasons, getEpisodes, getImageUrl, buildStreamUrl,
+  getSimilarItems, getSearchSuggestions, getJellioSegments,
+  reportPlaybackStart, reportPlaybackProgress, reportPlaybackStopped,
+  toggleFavorite, sendGroupWatchReaction, TICKS_PER_SECOND, TICKS_PER_MS,
+} from '../../data/api.js';
+import { AvplayAdapter, EngineType, PlayState } from '../../player/avplayAdapter.js';
+import { SubtitleRenderer, parseSubtitles } from '../../player/subtitleRenderer.js';
 import { PlayerControls } from './playerControls.js';
 import { SkipOverlay } from './skipOverlay.js';
-import { UpNextOverlay } from './upNextOverlay.js';
-import { EpisodesPanel, StreamsPanel, SimpleListDrawer } from './sideDrawers.js';
+import { UpNextOverlay, NEAR_END_THRESHOLD_SECONDS } from './upNextOverlay.js';
 import {
-  getItem,
-  getItemDetails,
-  getEpisodes,
-  getSeasons,
-  getPlaybackInfo,
-  getMediaSources,
-  prefetchStreams,
-  warmSecondSource,
-  buildStreamUrl,
-  reportPlaybackStart,
-  reportPlaybackProgress,
-  reportPlaybackStopped,
-  creditRealWatch,
-  reportRealDuration,
-  getIntroSkipperSegments,
-  getCommunitySkipSegments,
-  getMediaSegments,
-  getRecommendationCandidates,
-  TICKS_PER_MS,
-  startSleepTimer,
-  cancelSleepTimer,
-} from '../../data/api.js';
-import { mergeSkipSegments, chapterFallbackSegments } from '../../runtime/skipSegments.js';
-import { loadFailoverSources, planFailover, failoverOutcome, describeFailover } from '../../runtime/failoverSources.js';
-import { isBadStream } from '../../runtime/streamHealth.js';
-import { selectStreamLanguage } from '../../runtime/streamLanguage.js';
+  EpisodesPanel, StreamsPanel, SubtitleDrawer, AudioDrawer, SleepDrawer, ReactionDrawer,
+} from './sideDrawers.js';
+import { PlayerPrefs } from '../../data/prefs.js';
+import { nowPlayingManager } from '../../data/nowplaying.js';
 import { syncPlayManager } from '../../data/syncplay.js';
+import { getSession } from '../../data/session.js';
 import { showToast } from '../overlays/toasts.js';
-import { extractMediaTechBadges } from '../screens/detail.js';
+import { Route } from '../router.js';
+import {
+  mergeSkipSegments, activeSkipSegment, shouldShowUpNextNow, chapterFallbackSegments,
+} from '../../runtime/skipSegments.js';
+import { computeEpisodeNavState, earlierSeasonIndexes, isSpecialsSeason } from '../../runtime/episodeNav.js';
+import {
+  loadFailoverSources, planFailover, failoverOutcome, describeFailover,
+} from '../../runtime/failoverSources.js';
+import { badSourceKind, markBadSource, unmarkBadSource, stoppedTooEarly } from '../../runtime/streamHealth.js';
+import { preferredStreamLanguage, selectStreamLanguage } from '../../runtime/streamLanguage.js';
+import { isFinished } from '../../runtime/resumeRules.js';
+import {
+  endRecsQualify, recommendationSourceId, recommendationMediaType, tmdbIdOf,
+  chooseRecommendations, shouldExitAfterPause, SeekWatch,
+} from '../../runtime/endRecs.js';
+import { focusElement, focusFirstIn } from '../../input/spatialNav.js';
 import { RemoteKey } from '../../input/remote.js';
-import { focusFirstIn } from '../../input/spatialNav.js';
-import { router, Route } from '../router.js';
 
-export const PROGRESS_REPORT_INTERVAL_MS = 5000;
-export const REAL_WATCH_THRESHOLD = 0.90;
+const HOLD_SEEK_STEPS_SEC = [10, 20, 30, 60, 120];
+const BUFFER_STALL_THRESHOLD_MS = 15000;
 
 export class PlayerScreen {
-  constructor(options = {}) {
-    this.options = options;
-    this.itemId = options.itemId || null;
-    this.mediaSourceId = options.mediaSourceId || null;
-    this.startPositionTicks = options.startPositionTicks || 0;
+  constructor(containerOrOptions = {}, maybeOptions = {}) {
+    let options = containerOrOptions || {};
+    let container = null;
+    if (containerOrOptions && typeof containerOrOptions.querySelector === 'function') {
+      container = containerOrOptions;
+      options = maybeOptions || {};
+    }
 
-    this.container = null;
+    this.options = options;
+    this.container = container;
+    this.itemId = options.itemId || null;
+    this.item = options.item || null;
+    this.seriesItem = null;
+    this.resume = options.resume !== false;
+    this.mediaSourceId = options.mediaSourceId || null;
+    this.startPositionTicks = options.startPositionTicks != null ? options.startPositionTicks : null;
+    this.selectedEdition = options.selectedEdition || null;
+    this.router = options.router || null;
+    this.onNavigateToDetail = options.onNavigateToDetail || ((id, rec) => {
+      if (this.router && id) this.router.push(Route.Detail(id, rec));
+    });
+    this.onPlayNextItem = options.onPlayNextItem || null;
+    this.onExit = options.onExit || (() => {
+      if (this.router) this.router.pop();
+    });
+
+    this.playbackInfo = null;
+    this.mediaSources = [];
+    this.activeSource = null;
+    this.playSessionId = '';
+    this.seasons = [];
+    this.episodes = [];
+    this.currentEpisodeIndex = -1;
+    this.nextEpisode = null;
+    this.previousEpisode = null;
+    this.recommendations = [];
+    this.segments = { Introduction: { Start: 0, End: 0 }, Credits: { Start: 0, End: 0 } };
+
+    this.triedSourceIds = [];
+    this.subtitleTracks = [];
+    this.audioTracks = [];
+    this.activeSubKey = 'off';
+    this.activeAudioIdx = 0;
+
     this.adapter = null;
+    this.subtitleRenderer = new SubtitleRenderer();
     this.controls = null;
     this.skipOverlay = null;
     this.upNextOverlay = null;
     this.episodesPanel = null;
     this.streamsPanel = null;
+    this.subtitleDrawer = null;
+    this.audioDrawer = null;
+    this.sleepDrawer = null;
+    this.reactionDrawer = null;
 
-    this.item = null;
-    this.mediaSources = [];
-    this.currentSource = null;
-    this.seasons = [];
-    this.episodes = [];
-    this.nextEpisode = null;
-    this.previousEpisode = null;
-    this.skipSegments = null;
+    this.seekWatch = new SeekWatch();
+    this.pausedSinceMs = 0;
+    this.bufferingSinceMs = 0;
+    this.bufferSwitchShown = false;
+    this.autoSkippedIntro = false;
+    this.autoRemovedFromWatchlist = false;
+    this.upNextShown = false;
+    this.endScreenShown = false;
+    this.upNextDismissed = false;
 
+    this.holdSeekCount = 0;
+    this.holdSeekLastAt = 0;
+    this.sleepTimerHandle = null;
+    this.sleepEndOfVideo = false;
+    this.sleepMode = 'off';
     this.progressTimer = null;
-    this.lastReportedTicks = 0;
-    this.realWatchCredited = false;
-    this.realDurationReported = false;
-    this.nextEpWarmed = false;
-    this.ttlRefreshed = false;
-    this.nextSecondSourceTimer = null;
+    this.syncSubs = [];
+    this.destroyed = false;
 
-    this.triedSourceIds = new Set();
-    this.playbackSessionId = null;
-
-    this.syncPlayUnsubscribe = null;
+    this._audioCtx = null;
+    this._audioGainNode = null;
   }
 
-  async render(container, itemId = this.itemId, mediaSourceId = this.mediaSourceId, startPositionTicks = this.startPositionTicks) {
-    this.container = container;
-    this.itemId = itemId;
-    this.mediaSourceId = mediaSourceId;
-    this.startPositionTicks = startPositionTicks || 0;
+  async render(container, itemId = null, mediaSourceIdOrOpts = null, startPositionTicks = null) {
+    if (container) this.container = container;
+    if (itemId) this.itemId = itemId;
+    if (mediaSourceIdOrOpts && typeof mediaSourceIdOrOpts === 'object') {
+      const playOptions = mediaSourceIdOrOpts;
+      if (playOptions.item) this.item = playOptions.item;
+      if (playOptions.resume !== undefined) this.resume = playOptions.resume !== false;
+      if (playOptions.mediaSourceId) this.mediaSourceId = playOptions.mediaSourceId;
+      if (playOptions.startPositionTicks != null) this.startPositionTicks = playOptions.startPositionTicks;
+      if (playOptions.selectedEdition) this.selectedEdition = playOptions.selectedEdition;
+    } else {
+      if (typeof mediaSourceIdOrOpts === 'string') {
+        this.mediaSourceId = mediaSourceIdOrOpts;
+      }
+      if (typeof startPositionTicks === 'number') {
+        this.startPositionTicks = startPositionTicks;
+      }
+    }
+    return this.mount();
+  }
 
-    container.innerHTML = `
-      <div class="jellio-screen jellio-player-screen" id="jellio-player-screen-root" style="position: absolute; inset: 0; background: #000000; z-index: 10;">
-        <div id="player-loading-spinner" style="position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); color: #ffffff; font-size: 20px; font-weight: 700; display: flex; flex-direction: column; align-items: center; gap: 16px;">
-          <div style="width: 48px; height: 48px; border: 4px solid rgba(255,255,255,0.2); border-top-color: var(--jellio-trending); border-radius: 50%; animation: spin 1s linear infinite;"></div>
-          <span>Loading stream...</span>
+  async mount() {
+    this.destroyed = false;
+    this._enablePlaybackMode(true);
+    this._buildDom();
+
+    this.adapter = new AvplayAdapter({
+      avplayEl: typeof document !== 'undefined' ? document.getElementById('av-player') : null,
+      html5El: typeof document !== 'undefined' ? document.getElementById('html5-player') : null,
+      mountEl: this.container,
+    });
+
+    this.adapter.on('statechange', (state) => this._onAdapterStateChange(state));
+    this.adapter.on('timeupdate', (posMs, durMs) => this._onAdapterTimeUpdate(posMs, durMs));
+    this.adapter.on('ready', () => {
+      if (!this.destroyed && this.adapter) this.adapter.play();
+    });
+    this.adapter.on('subtitlechange', (text) => {
+      if (this.activeSubKey === 'avplay' && this.subtitleRenderer) {
+        this.subtitleRenderer.setCues([{ startMs: 0, endMs: 999999999, text: String(text || '') }]);
+        this.subtitleRenderer.renderAt(1000);
+      }
+    });
+    this.adapter.on('error', (err) => this._onPlaybackError(err));
+    this.adapter.on('ended', () => this._onPlaybackEnded());
+
+    await this._loadItemAndPlay();
+  }
+
+  unmount() {
+    this.destroyed = true;
+
+    if (this.progressTimer) clearInterval(this.progressTimer);
+    if (this.sleepTimerHandle) clearTimeout(this.sleepTimerHandle);
+    this.syncSubs.forEach((unsub) => { try { unsub(); } catch (e) {} });
+    this.syncSubs = [];
+
+    this._reportStop();
+    nowPlayingManager.setLocalPaused(null);
+
+    if (this.controls) this.controls.destroy();
+    if (this.skipOverlay) this.skipOverlay.destroy();
+    if (this.upNextOverlay) this.upNextOverlay.destroy();
+    if (this.subtitleRenderer) this.subtitleRenderer.destroy();
+    if (this.adapter) this.adapter.destroy();
+    if (this._audioCtx && typeof this._audioCtx.close === 'function') {
+      try { this._audioCtx.close(); } catch (e) {}
+    }
+
+    this._closeAllDrawers();
+    this._enablePlaybackMode(false);
+  }
+
+  destroy() {
+    this.unmount();
+  }
+
+  _enablePlaybackMode(enable) {
+    if (typeof document === 'undefined') return;
+    if (document.documentElement && document.documentElement.classList) {
+      if (enable) document.documentElement.classList.add('jellio-playback-mode');
+      else document.documentElement.classList.remove('jellio-playback-mode');
+    }
+    if (document.body && document.body.classList) {
+      if (enable) document.body.classList.add('jellio-playback-mode');
+      else document.body.classList.remove('jellio-playback-mode');
+    }
+  }
+
+  _buildDom() {
+    const item = this.item || {};
+    const bgId = (item.Type === 'Episode' && item.SeriesId) ? item.SeriesId : this.itemId;
+    const bgUrl = bgId ? getImageUrl(bgId, null, 'Backdrop', 1920) : '';
+
+    this.container.innerHTML = `
+      <div class="jellio-screen" id="jellio-player-screen-root" style="background:transparent;">
+        <div class="jellio-player-loading-backdrop" id="jellio-player-loading" style="background-image:url('${bgUrl}');">
+          <div style="position:absolute;inset:0;background:radial-gradient(circle, rgba(0,0,0,0.45), rgba(0,0,0,0.88));display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;">
+            <div class="jellio-spinner"></div>
+            <div id="jellio-player-loading-text" style="font-size:15px;color:#fff;font-weight:600;">Preparing stream...</div>
+          </div>
         </div>
+        <div id="player-buffer-switch-banner" style="display:none;position:absolute;top:28px;left:50%;transform:translateX(-50%);background:rgba(16,18,22,0.94);border:1px solid rgba(255,255,255,0.2);padding:12px 20px;border-radius:14px;z-index:45;align-items:center;gap:14px;">
+          <span style="font-size:14px;color:#fff;">Stream appears to be stalling.</span>
+          <button type="button" class="jellio-btn jellio-btn-primary" data-focusable="true" id="player-buffer-switch-btn" style="padding:8px 16px;">Switch Stream</button>
+          <button type="button" class="jellio-btn jellio-btn-secondary" data-focusable="true" id="player-buffer-dismiss-btn" style="padding:8px 14px;">Keep Waiting</button>
+        </div>
+        <div id="player-controls-host"></div>
+        <div id="player-skip-host"></div>
+        <div id="player-upnext-host"></div>
+        <div id="player-drawer-host"></div>
       </div>
     `;
 
-    try {
-      await this.loadMediaData();
-      await this.initPlayback();
-    } catch (err) {
-      this.handlePlaybackFailure(err);
-    }
-  }
-
-  async loadMediaData() {
-    this.item = await getItemDetails(this.itemId);
-    const playbackInfo = await getPlaybackInfo(this.itemId, this.startPositionTicks, this.mediaSourceId);
-    this.playbackSessionId = playbackInfo?.PlaySessionId || null;
-    this.mediaSources = playbackInfo?.MediaSources || [];
-
-    if (this.mediaSourceId) {
-      this.currentSource = this.mediaSources.find((s) => s.Id === this.mediaSourceId) || this.mediaSources[0];
-    } else {
-      this.currentSource = this.mediaSources[0];
-    }
-
-    if (!this.currentSource) {
-      throw new Error('No playable media source found');
-    }
-
-    if (this.item.Type === 'Episode' && this.item.SeriesId) {
-      try {
-        const [seasons, eps] = await Promise.all([
-          getSeasons(this.item.SeriesId),
-          getEpisodes(this.item.SeriesId, this.item.SeasonId),
-        ]);
-        this.seasons = seasons;
-        this.episodes = eps;
-
-        const currentIndex = eps.findIndex((e) => e.Id === this.itemId);
-        if (currentIndex !== -1) {
-          this.previousEpisode = currentIndex > 0 ? eps[currentIndex - 1] : null;
-          this.nextEpisode = currentIndex < eps.length - 1 ? eps[currentIndex + 1] : null;
-        }
-      } catch (_) {}
-    }
-
-    await this.resolveSkipSegments();
-  }
-
-  async resolveSkipSegments() {
-    try {
-      const [introData, commData, segData] = await Promise.all([
-        getIntroSkipperSegments(this.itemId).catch(() => null),
-        getCommunitySkipSegments(this.itemId).catch(() => null),
-        getMediaSegments(this.itemId).catch(() => null),
-      ]);
-
-      let merged = null;
-      if (introData) merged = mergeSkipSegments(merged, introData);
-      if (commData) merged = mergeSkipSegments(merged, commData);
-      if (segData) merged = mergeSkipSegments(merged, segData);
-
-      if (!merged && this.item?.Chapters && this.item.Chapters.length > 0) {
-        merged = chapterFallbackSegments(this.item.Chapters, this.item.RunTimeTicks, 10000000);
-      }
-      this.skipSegments = merged;
-    } catch (_) {}
-  }
-
-  async initPlayback() {
-    const screenRoot = this.container.querySelector('#jellio-player-screen-root');
-    const spinner = this.container.querySelector('#player-loading-spinner');
-
-    this.adapter = new AvplayAdapter();
-    const isEpisode = this.item.Type === 'Episode';
-    const seriesTitle = isEpisode ? this.item.SeriesName : '';
-    const seasonEp = isEpisode ? `S${this.item.ParentIndexNumber || 1}E${this.item.IndexNumber || 1}` : '';
-    const badges = extractMediaTechBadges(this.item);
-    const qualityBadge = badges.length > 0 ? badges[0] : '';
-
-    this.controls = new PlayerControls({
-      title: this.item.Name || 'Playback',
-      subtitle: isEpisode ? this.item.Name : (this.item.ProductionYear ? String(this.item.ProductionYear) : ''),
-      seriesName: seriesTitle,
-      seasonEpisode: seasonEp,
-      qualityBadge,
-      chapters: this.item.Chapters || [],
-      isEpisode,
-      hasPreviousEpisode: Boolean(this.previousEpisode),
-      hasNextEpisode: Boolean(this.nextEpisode),
-      inGroup: Boolean(syncPlayManager.group),
-      onPlayPause: () => this.adapter.togglePlayPause(),
-      onSeekDelta: (deltaSec) => this.adapter.stepSeek(deltaSec),
-      onSeekTo: (targetMs) => this.adapter.seek(targetMs),
-      onPreviousEpisode: () => this.playPreviousEpisode(),
-      onNextEpisode: () => this.playNextEpisode(),
-      onOpenAudioMenu: () => this.openAudioMenu(),
-      onOpenSubtitleMenu: () => this.openSubtitleMenu(),
-      onOpenStreamsMenu: () => this.openStreamsMenu(),
-      onOpenEpisodesMenu: () => this.openEpisodesMenu(),
-      onOpenSpeedMenu: () => this.openSpeedMenu(),
-      onOpenSleepMenu: () => this.openSleepMenu(),
-      onOpenChat: () => this.openGroupChat(),
+    this.controls = new PlayerControls(this.container.querySelector('#player-controls-host'), {
+      onPlayPause: () => this.togglePlayPause(),
+      onSeekDelta: (sec) => this.seekDelta(sec),
+      onSeekTo: (ms) => this.seekToMs(ms),
+      onPreviousEpisode: () => this._playAdjacentEpisode(this.previousEpisode),
+      onNextEpisode: () => this._playAdjacentEpisode(this.nextEpisode),
+      onOpenEpisodes: () => this._openEpisodesDrawer(),
+      onOpenStreams: () => this._openStreamsDrawer(),
+      onOpenSubtitles: () => this._openSubtitlesDrawer(),
+      onOpenAudio: () => this._openAudioDrawer(),
+      onOpenSleep: () => this._openSleepDrawer(),
+      onOpenReactions: () => this._openReactionDrawer(),
+      onBack: () => this._exitPlayer(),
     });
 
-    const hudEl = this.controls.render();
-    screenRoot.appendChild(hudEl);
-
     this.skipOverlay = new SkipOverlay({
-      parentEl: screenRoot,
+      parentEl: this.container.querySelector('#player-skip-host'),
       onSkip: (targetSec) => {
-        this.adapter.seek(targetSec * 1000);
+        this.seekToMs(Math.round(targetSec * 1000));
+        this.skipOverlay.dismiss();
       },
     });
 
     this.upNextOverlay = new UpNextOverlay({
-      parentEl: screenRoot,
-      nextEpisode: this.nextEpisode,
-      onPlayNext: (nextEp) => {
-        this.destroy();
-        router.replace(Route.Player(nextEp.Id));
-      },
+      parentEl: this.container.querySelector('#player-upnext-host'),
+      onPlayNext: (ep) => this._playAdjacentEpisode(ep),
       onReplay: () => {
-        this.adapter.seek(0);
-        this.adapter.play();
+        this.endScreenShown = false;
+        this.upNextShown = false;
+        this.seekToMs(0);
+        if (this.adapter) this.adapter.play();
       },
-      onBack: () => {
-        this.destroy();
-        router.pop();
+      onBack: () => this._exitPlayer(),
+      onDismiss: () => {
+        this.upNextDismissed = true;
+      },
+      onSelectRecommendation: (rec) => {
+        if (rec && rec.Id) {
+          this.onNavigateToDetail(rec.Id, rec);
+        }
       },
     });
 
+    const drawerHost = this.container.querySelector('#player-drawer-host');
     this.episodesPanel = new EpisodesPanel({
-      parentEl: screenRoot,
-      seasons: this.seasons,
-      episodes: this.episodes,
-      currentSeasonId: this.item.SeasonId,
-      currentEpisodeId: this.itemId,
-      onSelectEpisode: (epId) => {
-        this.destroy();
-        router.replace(Route.Player(epId));
+      parentEl: drawerHost,
+      onSelectEpisode: (id, ep) => {
+        const target = ep || this.episodes.find((x) => x.Id === id);
+        if (target) this._playAdjacentEpisode(target);
       },
+      onSwitchSeason: (sid) => this._switchDrawerSeason(sid),
+      onClose: () => this._restoreFocusAfterDrawer(),
     });
-
     this.streamsPanel = new StreamsPanel({
-      parentEl: screenRoot,
-      sources: this.mediaSources,
-      currentSourceId: this.currentSource.Id,
-      onSelectSource: (src) => {
-        this.switchStreamSource(src);
+      parentEl: drawerHost,
+      onSelectSource: (src) => this._switchStreamSource(src),
+      onClose: () => this._restoreFocusAfterDrawer(),
+    });
+    this.subtitleDrawer = new SubtitleDrawer({
+      parentEl: drawerHost,
+      onSelectTrack: (key) => this._selectSubtitleTrack(key),
+      onStyleChange: (style) => {
+        if (this.subtitleRenderer) {
+          this.subtitleRenderer.setStyle(style);
+          this.subtitleRenderer.renderAt(this.adapter ? this.adapter.currentTimeMs : 0);
+        }
       },
-    });
-
-    this.bindAdapterEvents();
-
-    const startMs = Math.round(this.startPositionTicks / TICKS_PER_MS);
-    const directPlay = Boolean(this.currentSource.SupportsDirectPlay !== false && !this.currentSource.RequiresTranscoding);
-    const streamUrl = buildStreamUrl(this.itemId, this.currentSource, {
-      directPlay,
-      startPositionTicks: this.startPositionTicks,
-      playSessionId: this.playbackSessionId,
-    });
-
-    this.triedSourceIds.add(this.currentSource.Id);
-
-    await this.adapter.loadStream(streamUrl, startMs);
-    if (spinner) spinner.style.display = 'none';
-
-    this.adapter.play();
-    this.controls.show();
-    this.startProgressReporting();
-    this.listenToSyncPlay();
-  }
-
-  bindAdapterEvents() {
-    this.adapter.on('timeupdate', (currentMs, durationMs) => {
-      this.controls.updateProgress(currentMs, durationMs);
-      const currentSec = currentMs / 1000;
-      const durationSec = durationMs / 1000;
-
-      if (this.skipOverlay) {
-        this.skipOverlay.updatePlaybackTime(currentSec, this.skipSegments);
-      }
-      if (this.upNextOverlay) {
-        this.upNextOverlay.updatePlaybackTime(currentSec, durationSec, this.skipSegments);
-      }
-
-      if (durationSec > 0 && !this.realWatchCredited) {
-        if (currentSec / durationSec >= REAL_WATCH_THRESHOLD) {
-          this.realWatchCredited = true;
-          creditRealWatch(this.itemId);
+      onOffsetChange: (offsetMs) => {
+        if (this.subtitleRenderer) {
+          this.subtitleRenderer.setOffsetMs(offsetMs);
+          this.subtitleRenderer.renderAt(this.adapter ? this.adapter.currentTimeMs : 0);
         }
-      }
-
-      if (durationSec > 0 && !this.realDurationReported) {
-        this.realDurationReported = true;
-        reportRealDuration(this.itemId, durationMs * TICKS_PER_MS);
-      }
-
-      // At 70% playback progress, call prefetchStreams(currentItemId) to refresh TTL before end of long items
-      if (durationSec > 0 && !this.ttlRefreshed && (currentSec / durationSec >= 0.70)) {
-        this.ttlRefreshed = true;
-        prefetchStreams(this.itemId);
-      }
-
-      // Pre-warm next episode earlier: at Math.min(creditsStart > 0 ? creditsStart - 25 : Infinity, durationSec - 60)
-      if (this.nextEpisode && !this.nextEpWarmed && durationSec > 60) {
-        const creditsStart = (this.skipSegments && this.skipSegments.Credits && this.skipSegments.Credits.Start > 0)
-          ? this.skipSegments.Credits.Start
-          : 0;
-        const warmupTriggerSec = Math.min(
-          creditsStart > 0 ? creditsStart - 25 : Infinity,
-          durationSec - 60
-        );
-        if (currentSec >= warmupTriggerSec) {
-          this.nextEpWarmed = true;
-          const nextId = this.nextEpisode.Id;
-          prefetchStreams(nextId);
-          getMediaSources(nextId).then((sources) => {
-            if (sources && sources.length >= 2) {
-              this.nextSecondSourceTimer = warmSecondSource(nextId, sources);
-            }
-          }).catch(() => {});
+      },
+      onClose: () => this._restoreFocusAfterDrawer(),
+    });
+    this.audioDrawer = new AudioDrawer({
+      parentEl: drawerHost,
+      onSelectTrack: (idx) => this._selectAudioTrack(idx),
+      onBoostChange: (enabled) => this._applyDialogueBoost(enabled),
+      onDelayChange: () => {},
+      onClose: () => this._restoreFocusAfterDrawer(),
+    });
+    this.sleepDrawer = new SleepDrawer({
+      parentEl: drawerHost,
+      onSelectOption: (opt) => this._setSleepTimer(opt),
+      onClose: () => this._restoreFocusAfterDrawer(),
+    });
+    this.reactionDrawer = new ReactionDrawer({
+      parentEl: drawerHost,
+      onSendReaction: async (emoji) => {
+        try {
+          if (syncPlayManager.group && syncPlayManager.group.GroupId) {
+            await sendGroupWatchReaction(syncPlayManager.group.GroupId, emoji);
+          }
+          showToast(`Sent ${emoji}`, 'info', 1800);
+        } catch (err) {
+          showToast('Failed to send reaction', 'error');
         }
-      }
+      },
+      onClose: () => this._restoreFocusAfterDrawer(),
     });
 
-    this.adapter.on('play', () => {
-      this.controls.setPlaying(true);
-    });
-
-    this.adapter.on('pause', () => {
-      this.controls.setPlaying(false);
-      this.controls.show();
-    });
-
-    this.adapter.on('ended', () => {
-      this.controls.setPlaying(false);
-      this.stopProgressReporting();
-      reportPlaybackStopped(this.itemId, this.currentSource?.Id, this.adapter.getCurrentTime() * TICKS_PER_MS);
-      if (this.upNextOverlay) {
-        this.upNextOverlay.showEndScreen(this.item.Name, this.controls.formatSubtitle());
-      }
-    });
-
-    this.adapter.on('error', (err) => {
-      this.handlePlaybackFailure(err);
-    });
-  }
-
-  startProgressReporting() {
-    this.stopProgressReporting();
-    reportPlaybackStart(this.itemId, this.currentSource?.Id, this.startPositionTicks);
-
-    this.progressTimer = setInterval(() => {
-      if (!this.adapter) return;
-      const currentMs = this.adapter.getCurrentTime();
-      const isPaused = this.adapter.state === PlayState.PAUSED;
-      const ticks = currentMs * TICKS_PER_MS;
-      this.lastReportedTicks = ticks;
-      reportPlaybackProgress(this.itemId, this.currentSource?.Id, ticks, isPaused);
-    }, PROGRESS_REPORT_INTERVAL_MS);
-  }
-
-  stopProgressReporting() {
-    if (this.progressTimer) {
-      clearInterval(this.progressTimer);
-      this.progressTimer = null;
+    const swBtn = this.container.querySelector('#player-buffer-switch-btn');
+    const swDismiss = this.container.querySelector('#player-buffer-dismiss-btn');
+    if (swBtn) {
+      swBtn.addEventListener('click', () => {
+        this._hideBufferBanner();
+        this._attemptFailover('stalled buffering');
+      });
     }
-  }
-
-  listenToSyncPlay() {
-    if (!syncPlayManager.group) return;
-
-    this.syncPlayUnsubscribe = syncPlayManager.subscribeCommands((cmd) => {
-      if (!cmd || !this.adapter) return;
-      if (cmd.command === 'Pause') {
-        this.adapter.pause();
-      } else if (cmd.command === 'Unpause') {
-        this.adapter.play();
-      } else if (cmd.command === 'Seek' && cmd.positionTicks != null) {
-        const ms = Math.round(cmd.positionTicks / TICKS_PER_MS);
-        this.adapter.seek(ms);
-      }
-    });
-  }
-
-  async handlePlaybackFailure(err) {
-    this.stopProgressReporting();
-    showToast('Playback failed, looking for failover stream...');
-
-    const deps = {
-      now: Date.now,
-      lastList: () => ({ sources: this.mediaSources, at: Date.now() }),
-      fetchSources: async () => this.mediaSources,
-      isBad: (source) => (isBadStream(this.itemId, source) ? 'hard' : null),
-      byLanguage: (list) => selectStreamLanguage(list, 'eng'),
-    };
-
-    const loaded = await loadFailoverSources(deps);
-    const plan = planFailover(loaded.sources, Array.from(this.triedSourceIds), deps);
-    const outcome = failoverOutcome(loaded, plan);
-
-    if (outcome.action === 'navigate' && outcome.sourceId) {
-      const nextSrc = this.mediaSources.find((s) => s.Id === outcome.sourceId);
-      if (nextSrc) {
-        showToast(`Failing over to ${nextSrc.Name || 'next stream'}`);
-        this.switchStreamSource(nextSrc);
-        return;
-      }
-    }
-
-    this.showErrorPanel(err ? err.message : 'No playable stream left');
-  }
-
-  switchStreamSource(newSource) {
-    this.currentSource = newSource;
-    this.mediaSourceId = newSource.Id;
-    this.triedSourceIds.add(newSource.Id);
-
-    const currentMs = this.adapter ? this.adapter.getCurrentTime() : 0;
-    const directPlay = Boolean(newSource.SupportsDirectPlay !== false && !newSource.RequiresTranscoding);
-    const streamUrl = buildStreamUrl(this.itemId, newSource, {
-      directPlay,
-      startPositionTicks: currentMs * TICKS_PER_MS,
-      playSessionId: this.playbackSessionId,
-    });
-
-    if (this.adapter) {
-      this.adapter.loadStream(streamUrl, currentMs).then(() => {
-        this.adapter.play();
-        this.startProgressReporting();
+    if (swDismiss) {
+      swDismiss.addEventListener('click', () => {
+        this._hideBufferBanner();
+        this.bufferingSinceMs = 0;
       });
     }
   }
 
-  showErrorPanel(message) {
-    if (!this.container) return;
-    const panel = document.createElement('div');
-    panel.className = 'jellio-player-error-panel';
-    panel.innerHTML = `
-      <h2 style="font-size: 26px; font-weight: 700; color: var(--jellio-text);">Playback Error</h2>
-      <p style="font-size: 16px; color: var(--jellio-text-secondary); max-width: 480px;">${message}</p>
-      <div style="display: flex; gap: 12px; margin-top: 16px;">
-        <button class="jellio-btn jellio-btn-primary" data-focusable="true" id="player-err-back">Exit Player</button>
-        <button class="jellio-btn" data-focusable="true" id="player-err-retry">Retry</button>
-      </div>
-    `;
+  async _loadItemAndPlay() {
+    try {
+      if (!this.item || !this.item.MediaSources) {
+        this.item = await getItem(this.itemId);
+      }
+      if (this.destroyed) return;
 
-    this.container.appendChild(panel);
+      const loadingEl = this.container.querySelector('#jellio-player-loading');
+      if (loadingEl && this.item) {
+        const bgId = this.item.SeriesId || this.item.Id;
+        loadingEl.style.backgroundImage = `url('${getImageUrl(bgId, null, 'Backdrop', 1920)}')`;
+      }
 
-    panel.querySelector('#player-err-back').addEventListener('click', () => {
-      this.destroy();
-      router.pop();
-    });
+      if (this.item && this.item.Type === 'Episode' && this.item.SeriesId) {
+        this._loadEpisodeNeighborsAndSeries();
+      } else {
+        this._preloadEndRecommendations();
+      }
 
-    panel.querySelector('#player-err-retry').addEventListener('click', () => {
-      panel.remove();
-      this.render(this.container);
-    });
+      this._loadSkipSegments();
 
-    focusFirstIn(panel);
-  }
+      this.playbackInfo = await getPlaybackInfo(this.itemId);
+      if (this.destroyed) return;
 
-  playPreviousEpisode() {
-    if (this.previousEpisode) {
-      this.destroy();
-      router.replace(Route.Player(this.previousEpisode.Id));
+      this.playSessionId = (this.playbackInfo && this.playbackInfo.PlaySessionId) || '';
+      this.mediaSources = (this.playbackInfo && this.playbackInfo.MediaSources) || (this.item && this.item.MediaSources) || [];
+
+      if (this.mediaSources.length === 0) {
+        this._showLoadingText('No playable media streams found.');
+        showToast('No playable streams found', 'error');
+        return;
+      }
+
+      let chosen = null;
+      if (this.mediaSourceId) {
+        chosen = this.mediaSources.find((s) => s.Id === this.mediaSourceId);
+      }
+      if (!chosen) {
+        const lang = preferredStreamLanguage(
+          PlayerPrefs.getAudioLanguage(),
+          null
+        );
+        const ordered = lang ? selectStreamLanguage(this.mediaSources, lang) : this.mediaSources;
+        chosen = ordered.find((s) => !badSourceKind(this.itemId, s)) || ordered[0] || this.mediaSources[0];
+      }
+
+      this._bindSyncPlayEvents();
+      const initialTicks = this.startPositionTicks != null
+        ? this.startPositionTicks
+        : (this.resume ? ((this.item.UserData && this.item.UserData.PlaybackPositionTicks) || 0) : 0);
+      await this._startSource(chosen, initialTicks);
+    } catch (err) {
+      if (this.destroyed) return;
+      this._showLoadingText('Failed to start playback');
+      showToast((err && err.message) || 'Failed to load stream', 'error');
     }
   }
 
-  playNextEpisode() {
-    if (this.nextEpisode) {
-      this.destroy();
-      router.replace(Route.Player(this.nextEpisode.Id));
+  async _startSource(source, startTicks = 0) {
+    if (!source || this.destroyed) return;
+    this.activeSource = source;
+    if (source.Id && !this.triedSourceIds.includes(source.Id)) {
+      this.triedSourceIds.push(source.Id);
+    }
+
+    const streamUrl = buildStreamUrl(this.itemId, source, {
+      directPlay: true,
+      startPositionTicks: startTicks,
+      playSessionId: this.playSessionId,
+    });
+
+    const startMs = Math.max(0, Math.round((Number(startTicks) || 0) / TICKS_PER_MS));
+    if (startMs > 0) {
+      this.seekWatch.recordSeek(startTicks);
+    }
+
+    this._prepareTrackLists(source);
+    this._updateControlsMeta();
+
+    const loadingText = this.container.querySelector('#jellio-player-loading-text');
+    if (loadingText) loadingText.textContent = source.Name || 'Starting playback...';
+
+    this.adapter.loadStream(streamUrl, startMs, {
+      mimeType: source.Container === 'm3u8' || streamUrl.includes('.m3u8') ? 'application/x-mpegURL' : 'video/mp4',
+      prebufferEnabled: PlayerPrefs.getPrebuffer(),
+    });
+
+    this.subtitleRenderer.setStyle(PlayerPrefs.getSubtitleStyle());
+    this.subtitleRenderer.setOffsetMs(PlayerPrefs.getSubtitleOffsetMs(this.itemId));
+    if (this.activeSubKey !== 'off') {
+      await this._selectSubtitleTrack(this.activeSubKey);
+    }
+    this._applyDialogueBoost(PlayerPrefs.getDialogueBoost());
+
+    reportPlaybackStart(this.itemId, source.Id, startTicks).catch(() => {});
+
+    if (this.progressTimer) clearInterval(this.progressTimer);
+    this.progressTimer = setInterval(() => this._tickProgressReport(), 10000);
+  }
+
+  _prepareTrackLists(source) {
+    const streams = (source && source.MediaStreams) || [];
+    this.audioTracks = streams
+      .filter((s) => s.Type === 'Audio')
+      .map((s, idx) => ({
+        index: s.Index != null ? s.Index : idx,
+        label: [s.DisplayTitle || s.Title || `Audio ${idx + 1}`, s.Language, s.Codec].filter(Boolean).join(' - '),
+        language: s.Language || '',
+      }));
+
+    this.subtitleTracks = streams
+      .filter((s) => s.Type === 'Subtitle')
+      .map((s, idx) => ({
+        key: s.IsExternal || s.DeliveryUrl ? `ext:${s.Index}` : `emb:${s.Index != null ? s.Index : idx}`,
+        index: s.Index != null ? s.Index : idx,
+        label: [s.DisplayTitle || s.Title || `Subtitle ${idx + 1}`, s.Language].filter(Boolean).join(' - '),
+        language: s.Language || '',
+        codec: s.Codec || '',
+        deliveryUrl: s.DeliveryUrl || '',
+      }));
+
+    const prefSub = PlayerPrefs.getSubtitleLanguage();
+    if (prefSub && prefSub !== 'off' && this.subtitleTracks.length > 0) {
+      const match = this.subtitleTracks.find((t) => String(t.language).toLowerCase().startsWith(prefSub.toLowerCase()));
+      this.activeSubKey = match ? match.key : 'off';
+    } else {
+      this.activeSubKey = 'off';
     }
   }
 
-  openAudioMenu() {
-    if (!this.adapter) return;
-    const tracks = this.adapter.getAudioTracks();
-    const items = tracks.map((tr) => ({
-      id: tr.index,
-      label: tr.label || `${tr.language.toUpperCase()} (${tr.codec || tr.channels + 'ch'})`,
-    }));
-    const drawer = new SimpleListDrawer({
-      title: 'Audio Tracks',
-      items,
-      selectedId: this.adapter.selectedAudioIndex,
-      onSelect: (trackIndex) => {
-        this.adapter.selectAudioTrack(trackIndex);
-      },
-    });
-    drawer.open(this.container.querySelector('#jellio-player-screen-root'));
-  }
-
-  openSubtitleMenu() {
-    if (!this.adapter) return;
-    const tracks = this.adapter.getSubtitleTracks();
-    const items = [
-      { id: -1, label: 'Off' },
-      ...tracks.map((tr) => ({
-        id: tr.index,
-        label: tr.label || `${tr.language.toUpperCase()} Subtitle`,
-      })),
-    ];
-    const drawer = new SimpleListDrawer({
-      title: 'Subtitles',
-      items,
-      selectedId: this.adapter.selectedSubtitleIndex,
-      onSelect: (trackIndex) => {
-        this.adapter.selectSubtitleTrack(trackIndex);
-      },
-    });
-    drawer.open(this.container.querySelector('#jellio-player-screen-root'));
-  }
-
-  openStreamsMenu() {
-    if (this.streamsPanel) {
-      this.streamsPanel.open();
+  async _selectSubtitleTrack(key) {
+    this.activeSubKey = key;
+    if (key === 'off') {
+      this.subtitleRenderer.setEnabled(false);
+      this.subtitleRenderer.setCues([]);
+      if (this.adapter && this.adapter.engineType === EngineType.AVPLAY) {
+        try { this.adapter.selectSubtitleTrack(-1); } catch (e) {}
+      }
+      return;
     }
-  }
 
-  openEpisodesMenu() {
-    if (this.episodesPanel) {
-      this.episodesPanel.open();
-    }
-  }
+    const tr = this.subtitleTracks.find((t) => t.key === key);
+    if (!tr) return;
 
-  openSpeedMenu() {
-    const speeds = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
-    const items = speeds.map((sp) => ({
-      id: sp,
-      label: sp === 1.0 ? 'Normal (1x)' : `${sp}x`,
-    }));
-    const drawer = new SimpleListDrawer({
-      title: 'Playback Speed',
-      items,
-      selectedId: this.adapter.playbackSpeed,
-      onSelect: (speed) => {
-        this.adapter.setSpeed(speed);
-        this.controls.setSpeedLabel(speed);
-      },
-    });
-    drawer.open(this.container.querySelector('#jellio-player-screen-root'));
-  }
-
-  openSleepMenu() {
-    const sleepOptions = [
-      { id: 0, label: 'Off' },
-      { id: 15, label: '15 Minutes' },
-      { id: 30, label: '30 Minutes' },
-      { id: 45, label: '45 Minutes' },
-      { id: 60, label: '60 Minutes' },
-      { id: 90, label: '90 Minutes' },
-    ];
-    const drawer = new SimpleListDrawer({
-      title: 'Sleep Timer',
-      items: sleepOptions,
-      onSelect: (minutes) => {
-        if (minutes === 0) {
-          cancelSleepTimer();
-          showToast('Sleep timer canceled');
-        } else {
-          startSleepTimer(minutes);
-          showToast(`Sleep timer set for ${minutes} minutes`);
+    this.subtitleRenderer.setEnabled(true);
+    if (tr.deliveryUrl) {
+      const session = getSession();
+      const base = session ? session.serverAddress : '';
+      const url = tr.deliveryUrl.startsWith('http') ? tr.deliveryUrl : `${base}${tr.deliveryUrl}`;
+      try {
+        const res = await fetch(url);
+        if (res.ok) {
+          const text = await res.text();
+          const cues = parseSubtitles(text, tr.codec);
+          this.subtitleRenderer.setCues(cues);
+          this.subtitleRenderer.renderAt(this.adapter ? this.adapter.currentTimeMs : 0);
+          return;
         }
-      },
-    });
-    drawer.open(this.container.querySelector('#jellio-player-screen-root'));
+      } catch (err) {
+        showToast('Failed to load subtitle track', 'warning');
+      }
+    }
+
+    if (this.adapter && typeof this.adapter.selectSubtitleTrack === 'function') {
+      this.adapter.selectSubtitleTrack(tr.index);
+    }
   }
 
-  openGroupChat() {
-    showToast('Group Watch chat is active');
+  _selectAudioTrack(idx) {
+    this.activeAudioIdx = idx;
+    if (this.adapter && typeof this.adapter.selectAudioTrack === 'function') {
+      this.adapter.selectAudioTrack(idx);
+    }
+  }
+
+  _applyDialogueBoost(enabled) {
+    try {
+      const html5 = typeof document !== 'undefined' ? document.getElementById('html5-player') : null;
+      if (!html5 || typeof window === 'undefined') return;
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return;
+      if (!this._audioCtx) {
+        this._audioCtx = new AudioCtx();
+        const src = this._audioCtx.createMediaElementSource(html5);
+        this._audioGainNode = this._audioCtx.createGain();
+        src.connect(this._audioGainNode);
+        this._audioGainNode.connect(this._audioCtx.destination);
+      }
+      this._audioGainNode.gain.value = enabled ? 1.8 : 1.0;
+    } catch (e) {}
+  }
+
+  async _loadEpisodeNeighborsAndSeries() {
+    try {
+      const seriesId = this.item.SeriesId;
+      this.seriesItem = await getItem(seriesId).catch(() => null);
+      this.seasons = await getSeasons(seriesId).catch(() => []);
+      if (this.destroyed) return;
+
+      const seasonIdx = this.seasons.findIndex((s) => s.Id === this.item.SeasonId);
+      const activeSeason = this.seasons[seasonIdx] || this.seasons[0];
+      if (activeSeason) {
+        this.episodes = await getEpisodes(seriesId, activeSeason.Id).catch(() => []);
+        this.currentEpisodeIndex = this.episodes.findIndex((ep) => ep.Id === this.item.Id);
+
+        if (this.currentEpisodeIndex !== -1) {
+          if (this.currentEpisodeIndex + 1 < this.episodes.length) {
+            this.nextEpisode = this.episodes[this.currentEpisodeIndex + 1];
+          } else if (seasonIdx !== -1 && seasonIdx + 1 < this.seasons.length) {
+            const nextSeasonEps = await getEpisodes(seriesId, this.seasons[seasonIdx + 1].Id).catch(() => []);
+            if (nextSeasonEps.length > 0 && !isSpecialsSeason(this.seasons[seasonIdx + 1])) {
+              this.nextEpisode = nextSeasonEps[0];
+            }
+          }
+
+          if (this.currentEpisodeIndex > 0) {
+            this.previousEpisode = this.episodes[this.currentEpisodeIndex - 1];
+          } else if (seasonIdx > 0) {
+            const earlier = earlierSeasonIndexes(this.seasons.map(isSpecialsSeason), seasonIdx);
+            for (const ei of earlier) {
+              const prevEps = await getEpisodes(seriesId, this.seasons[ei].Id).catch(() => []);
+              if (prevEps.length > 0) {
+                this.previousEpisode = prevEps[prevEps.length - 1];
+                break;
+              }
+            }
+          }
+        }
+      }
+
+      this._updateControlsMeta();
+      await this._preloadEndRecommendations();
+    } catch (e) {}
+  }
+
+  async _preloadEndRecommendations() {
+    const hasNext = !!this.nextEpisode;
+    if (!endRecsQualify(this.item, hasNext)) return;
+    try {
+      const recSourceId = recommendationSourceId(this.item);
+      const tmdbId = tmdbIdOf(this.item, this.seriesItem);
+      const mediaType = recommendationMediaType(this.item);
+
+      const [tmdbRes, similarRes] = await Promise.all([
+        tmdbId ? getSearchSuggestions(this.item.SeriesName || this.item.Name || '', {
+          tmdbId,
+          mediaType,
+          enableVirtual: false,
+        }).catch(() => null) : Promise.resolve(null),
+        recSourceId ? getSimilarItems(recSourceId, 16).catch(() => []) : Promise.resolve([]),
+      ]);
+
+      if (this.destroyed) return;
+      const tmdbItems = (tmdbRes && (tmdbRes.Suggestions || tmdbRes.Items)) || [];
+      this.recommendations = chooseRecommendations({
+        tmdbItems,
+        jellyfinSimilar: similarRes || [],
+        currentItem: this.item,
+      });
+    } catch (e) {}
+  }
+
+  async _loadSkipSegments() {
+    try {
+      const runtimeTicks = (this.item && (this.item.RunTimeTicks || this.item.RuntimeTicks)) || 0;
+      const runtimeSec = runtimeTicks / TICKS_PER_SECOND;
+      const chapterFallback = chapterFallbackSegments((this.item && this.item.Chapters) || [], runtimeTicks, TICKS_PER_SECOND);
+      if (chapterFallback) {
+        this.segments = mergeSkipSegments(this.segments, chapterFallback, runtimeSec);
+      }
+      const serverSeg = await getJellioSegments(this.itemId);
+      if (serverSeg && !this.destroyed) {
+        this.segments = mergeSkipSegments(serverSeg, this.segments, runtimeSec);
+      }
+    } catch (e) {}
+  }
+
+  _updateControlsMeta() {
+    if (!this.controls || !this.item) return;
+    const isEp = this.item.Type === 'Episode';
+    const epTag = isEp && this.item.IndexNumber != null
+      ? `S${this.item.ParentIndexNumber || 1}:E${this.item.IndexNumber}`
+      : '';
+    const navState = computeEpisodeNavState({
+      isEpisode: isEp,
+      blockedInGroup: !!syncPlayManager.group,
+      hasPrevious: !!this.previousEpisode,
+      hasNext: !!this.nextEpisode,
+    });
+
+    this.controls.update({
+      title: isEp ? (this.item.SeriesName || this.item.Name) : (this.item.Name || ''),
+      subtitle: isEp ? [epTag, this.item.Name].filter(Boolean).join(' - ') : (this.item.ProductionYear ? String(this.item.ProductionYear) : ''),
+      overview: this.item.Overview || '',
+      isEpisode: isEp,
+      hasPrev: navState.showPrevious,
+      hasNext: navState.showNext,
+      groupWatchActive: !!syncPlayManager.group,
+    });
+  }
+
+  _onAdapterStateChange(state) {
+    const loadingEl = this.container.querySelector('#jellio-player-loading');
+    if (state === PlayState.PLAYING) {
+      if (loadingEl) loadingEl.classList.add('hidden');
+      this.pausedSinceMs = 0;
+      this.bufferingSinceMs = 0;
+      this._hideBufferBanner();
+      if (this.activeSource) unmarkBadSource(this.itemId, this.activeSource);
+      nowPlayingManager.setLocalPaused(null);
+      if (this.controls) {
+        this.controls.update({ paused: false });
+        if (this.controls.visible) this.controls.resetAutoHide();
+      }
+    } else if (state === PlayState.PAUSED) {
+      this.pausedSinceMs = this.pausedSinceMs || Date.now();
+      this.bufferingSinceMs = 0;
+      nowPlayingManager.setLocalPaused(this.item);
+      if (this.controls) {
+        this.controls.update({ paused: true });
+        this.controls.show(false);
+      }
+    } else if (state === PlayState.BUFFERING) {
+      this.bufferingSinceMs = this.bufferingSinceMs || Date.now();
+      if (loadingEl) loadingEl.classList.remove('hidden');
+    }
+  }
+
+  _onAdapterTimeUpdate(posMs, durMs) {
+    if (this.destroyed) return;
+    const durToUse = durMs > 0
+      ? durMs
+      : Math.round(((this.item && (this.item.RunTimeTicks || this.item.RuntimeTicks)) || 0) / TICKS_PER_MS);
+    const posTicks = Math.round(posMs * TICKS_PER_MS);
+    const durTicks = Math.round(durToUse * TICKS_PER_MS);
+
+    if (this.pausedSinceMs > 0 && shouldExitAfterPause(this.pausedSinceMs)) {
+      showToast('Playback exited after 1 hour paused', 'info');
+      this._exitPlayer();
+      return;
+    }
+
+    if (this.bufferingSinceMs > 0 && !this.bufferSwitchShown && PlayerPrefs.getBufferSwitch()) {
+      if (Date.now() - this.bufferingSinceMs >= BUFFER_STALL_THRESHOLD_MS && this.mediaSources.length > 1) {
+        this.bufferSwitchShown = true;
+        this._showBufferBanner();
+      }
+    }
+
+    const swRes = this.seekWatch.observePosition(posTicks, false);
+    if (swRes.action === 'retry-seek' || swRes.action === 'recover-jump') {
+      const targetMs = Math.round(swRes.targetTicks / TICKS_PER_MS);
+      if (this.adapter) this.adapter.seek(targetMs);
+    }
+
+    if (this.subtitleRenderer && this.activeSubKey !== 'avplay') {
+      this.subtitleRenderer.renderAt(posMs);
+    }
+
+    if (this.controls) {
+      this.controls.updateProgress(posMs, durToUse, 0);
+    }
+
+    if (!this.autoRemovedFromWatchlist && PlayerPrefs.getRemoveFromWatchlistAfterWatching() && isFinished({ RunTimeTicks: durTicks, UserData: { PlaybackPositionTicks: posTicks } })) {
+      this.autoRemovedFromWatchlist = true;
+      toggleFavorite(this.itemId, false).catch(() => {});
+    }
+
+    const posSec = posMs / 1000;
+    const durSec = durToUse / 1000;
+    const seg = activeSkipSegment(this.segments, posSec);
+    if (seg) {
+      if (seg.kind === 'intro' && !this.autoSkippedIntro && PlayerPrefs.getAutoSkipIntro()) {
+        this.autoSkippedIntro = true;
+        showToast('Skipped Intro', 'info', 2000);
+        this.seekToMs(Math.round(seg.target * 1000));
+        this.skipOverlay.dismiss();
+      } else {
+        this.skipOverlay.show(seg);
+      }
+    } else if (this.skipOverlay && this.skipOverlay.activeSegment) {
+      this.skipOverlay.dismiss();
+    }
+
+    if (!this.upNextShown && !this.upNextDismissed && this.nextEpisode) {
+      const inCredits = shouldShowUpNextNow(this.segments, posSec, durSec);
+      const nearEnd = durSec > 60 && durSec - posSec <= NEAR_END_THRESHOLD_SECONDS;
+      if (inCredits || nearEnd) {
+        this.upNextShown = true;
+        this.upNextOverlay.showUpNext(this.nextEpisode);
+      }
+    }
+  }
+
+  _onPlaybackError(err) {
+    if (this.destroyed) return;
+    if (this.activeSource) {
+      markBadSource(this.itemId, this.activeSource, { soft: false });
+    }
+    this._attemptFailover((err && err.message) || 'playback error');
+  }
+
+  _onPlaybackEnded() {
+    if (this.destroyed) return;
+    const curMs = this.adapter ? this.adapter.currentTimeMs : 0;
+    const expectedSec = ((this.item && (this.item.RunTimeTicks || this.item.RuntimeTicks)) || 0) / TICKS_PER_SECOND;
+    if (this.activeSource && stoppedTooEarly(curMs / 1000, expectedSec)) {
+      markBadSource(this.itemId, this.activeSource, { soft: true });
+      this._attemptFailover('ended prematurely (placeholder clip)');
+      return;
+    }
+
+    if (this.sleepEndOfVideo) {
+      this._exitPlayer();
+      return;
+    }
+
+    if (PlayerPrefs.getRemoveFromWatchlistAfterWatching() && !this.autoRemovedFromWatchlist) {
+      this.autoRemovedFromWatchlist = true;
+      toggleFavorite(this.itemId, false).catch(() => {});
+    }
+
+    if (!this.endScreenShown) {
+      this.endScreenShown = true;
+      if (this.nextEpisode || endRecsQualify(this.item, !!this.nextEpisode)) {
+        this.upNextOverlay.showEndScreen(this.item, this.nextEpisode, this.recommendations);
+      } else {
+        this._exitPlayer();
+      }
+    }
+  }
+
+  async _attemptFailover(reason) {
+    const lang = preferredStreamLanguage(PlayerPrefs.getAudioLanguage(), null);
+    const loaded = await loadFailoverSources({
+      lastList: () => (this.mediaSources.length ? { sources: this.mediaSources, at: Date.now() } : null),
+      fetchSources: async () => {
+        const info = await getPlaybackInfo(this.itemId);
+        return (info && info.MediaSources) || [];
+      },
+      skipRecent: true,
+    });
+    if (this.destroyed) return;
+
+    const sources = loaded.sources || this.mediaSources;
+    const plan = planFailover(sources, this.triedSourceIds, {
+      isBad: (src) => badSourceKind(this.itemId, src),
+      byLanguage: (list) => (lang ? selectStreamLanguage(list, lang) : list),
+    });
+    void describeFailover(plan);
+    const outcome = failoverOutcome(loaded, plan);
+
+    if (outcome.action === 'navigate') {
+      const nextSrc = sources.find((s) => s.Id === outcome.sourceId);
+      if (nextSrc) {
+        showToast('Switching to backup stream...', 'info', 2500);
+        const curTicks = Math.round(((this.adapter && this.adapter.currentTimeMs) || 0) * TICKS_PER_MS);
+        await this._startSource(nextSrc, curTicks);
+        return;
+      }
+    }
+
+    this._showLoadingText(`Playback failed (${reason}). No backup streams remaining.`);
+    showToast('Stream failed and no backups left', 'error');
+  }
+
+  togglePlayPause() {
+    if (!this.adapter) return;
+    if (this.adapter.state === PlayState.PAUSED) {
+      this.adapter.play();
+      if (syncPlayManager.group) syncPlayManager.requestUnpause().catch(() => {});
+    } else {
+      this.adapter.pause();
+      if (syncPlayManager.group) syncPlayManager.requestPause().catch(() => {});
+    }
+  }
+
+  seekDelta(deltaSeconds) {
+    if (!this.adapter) return;
+    const targetMs = Math.max(0, (this.adapter.currentTimeMs || 0) + Math.round(deltaSeconds * 1000));
+    this.controls && this.controls.flashSeek(deltaSeconds);
+    this.seekToMs(targetMs);
+  }
+
+  seekToMs(targetMs) {
+    if (!this.adapter) return;
+    const clamped = Math.max(0, Math.round(targetMs));
+    this.seekWatch.recordSeek(Math.round(clamped * TICKS_PER_MS));
+    this.adapter.seek(clamped);
+    if (syncPlayManager.group) syncPlayManager.requestSeek(Math.round(clamped * TICKS_PER_MS)).catch(() => {});
+  }
+
+  _handleHoldSeek(dirSign) {
+    const now = Date.now();
+    if (now - this.holdSeekLastAt < 450) {
+      this.holdSeekCount = Math.min(HOLD_SEEK_STEPS_SEC.length - 1, this.holdSeekCount + 1);
+    } else {
+      this.holdSeekCount = 0;
+    }
+    this.holdSeekLastAt = now;
+    const step = HOLD_SEEK_STEPS_SEC[this.holdSeekCount] || 10;
+    this.seekDelta(dirSign * step);
+  }
+
+  _playAdjacentEpisode(ep) {
+    if (!ep || !ep.Id) return;
+    if (this.onPlayNextItem) {
+      this.onPlayNextItem(ep);
+    } else if (this.router) {
+      this.router.replace(Route.Player(ep.Id, null, null));
+    }
+  }
+
+  _openEpisodesDrawer() {
+    this._closeAllDrawers();
+    this.episodesPanel.show({
+      episodes: this.episodes,
+      seasons: this.seasons,
+      currentSeasonId: this.item && this.item.SeasonId,
+      currentEpisodeId: this.itemId,
+    });
+  }
+
+  async _switchDrawerSeason(seasonId) {
+    const seriesId = this.item && this.item.SeriesId;
+    if (!seriesId || !seasonId) return;
+    const eps = await getEpisodes(seriesId, seasonId).catch(() => []);
+    this.episodesPanel.show({
+      episodes: eps,
+      seasons: this.seasons,
+      currentSeasonId: seasonId,
+      currentEpisodeId: this.itemId,
+    });
+  }
+
+  _openStreamsDrawer() {
+    this._closeAllDrawers();
+    this.streamsPanel.show({
+      sources: this.mediaSources,
+      currentSourceId: this.activeSource && this.activeSource.Id,
+    });
+  }
+
+  async _switchStreamSource(src) {
+    if (!src) return;
+    const posTicks = Math.round(((this.adapter && this.adapter.currentTimeMs) || 0) * TICKS_PER_MS);
+    await this._startSource(src, posTicks);
+  }
+
+  _openSubtitlesDrawer() {
+    this._closeAllDrawers();
+    this.subtitleDrawer.show({
+      itemId: this.itemId,
+      tracks: this.subtitleTracks,
+      activeTrackKey: this.activeSubKey,
+    });
+  }
+
+  _openAudioDrawer() {
+    this._closeAllDrawers();
+    this.audioDrawer.show({
+      tracks: this.audioTracks,
+      activeIndex: this.activeAudioIdx,
+    });
+  }
+
+  _openSleepDrawer() {
+    this._closeAllDrawers();
+    this.sleepDrawer.show(this.sleepMode);
+  }
+
+  _openReactionDrawer() {
+    this._closeAllDrawers();
+    this.reactionDrawer.show();
+  }
+
+  _setSleepTimer(opt) {
+    if (this.sleepTimerHandle) {
+      clearTimeout(this.sleepTimerHandle);
+      this.sleepTimerHandle = null;
+    }
+    this.sleepEndOfVideo = false;
+    this.sleepMode = opt.id;
+    if (opt.id === 'off') {
+      this.controls && this.controls.update({ sleepLabel: '' });
+      showToast('Sleep timer turned off', 'info');
+      return;
+    }
+    if (opt.id === 'end') {
+      this.sleepEndOfVideo = true;
+      this.controls && this.controls.update({ sleepLabel: 'Sleep: End' });
+      showToast('Sleep timer set to end of video', 'info');
+      return;
+    }
+    const mins = opt.minutes;
+    this.controls && this.controls.update({ sleepLabel: `Sleep: ${mins}m` });
+    showToast(`Sleep timer: ${mins} minutes`, 'info');
+    this.sleepTimerHandle = setTimeout(() => {
+      this._exitPlayer();
+    }, mins * 60 * 1000);
+  }
+
+  _anyDrawerOpen() {
+    return (
+      (this.episodesPanel && this.episodesPanel.visible) ||
+      (this.streamsPanel && this.streamsPanel.visible) ||
+      (this.subtitleDrawer && this.subtitleDrawer.visible) ||
+      (this.audioDrawer && this.audioDrawer.visible) ||
+      (this.sleepDrawer && this.sleepDrawer.visible) ||
+      (this.reactionDrawer && this.reactionDrawer.visible)
+    );
+  }
+
+  _closeAllDrawers() {
+    if (this.episodesPanel) this.episodesPanel.close(false);
+    if (this.streamsPanel) this.streamsPanel.close(false);
+    if (this.subtitleDrawer) this.subtitleDrawer.close(false);
+    if (this.audioDrawer) this.audioDrawer.close(false);
+    if (this.sleepDrawer) this.sleepDrawer.close(false);
+    if (this.reactionDrawer) this.reactionDrawer.close(false);
+  }
+
+  _restoreFocusAfterDrawer() {
+    if (this.controls && this.controls.visible) {
+      focusFirstIn(this.container.querySelector('#jellio-hud-root'));
+    }
+  }
+
+  _showBufferBanner() {
+    const el = this.container.querySelector('#player-buffer-switch-banner');
+    if (el) {
+      el.style.display = 'flex';
+      focusFirstIn(el);
+    }
+  }
+
+  _hideBufferBanner() {
+    const el = this.container.querySelector('#player-buffer-switch-banner');
+    if (el) el.style.display = 'none';
+  }
+
+  _showLoadingText(txt) {
+    const loadingEl = this.container.querySelector('#jellio-player-loading');
+    const txtEl = this.container.querySelector('#jellio-player-loading-text');
+    if (loadingEl) loadingEl.classList.remove('hidden');
+    if (txtEl) txtEl.textContent = txt;
+  }
+
+  _bindSyncPlayEvents() {
+    const unsubEvt = syncPlayManager.subscribeEvents((evt) => {
+      if (evt && evt.type === 'reaction' && evt.emoji) {
+        showToast(`${evt.username || 'Friend'} reacted ${evt.emoji}`, 'info', 2500);
+      }
+    });
+    this.syncSubs.push(unsubEvt);
+  }
+
+  _tickProgressReport() {
+    if (!this.adapter || !this.activeSource) return;
+    const posTicks = Math.round((this.adapter.currentTimeMs || 0) * TICKS_PER_MS);
+    reportPlaybackProgress(
+      this.itemId,
+      this.activeSource.Id,
+      posTicks,
+      this.adapter.state === PlayState.PAUSED
+    ).catch(() => {});
+  }
+
+  _reportStop() {
+    if (!this.activeSource) return;
+    const posTicks = Math.round(((this.adapter && this.adapter.currentTimeMs) || 0) * TICKS_PER_MS);
+    reportPlaybackStopped(this.itemId, this.activeSource.Id, posTicks).catch(() => {});
+  }
+
+  _exitPlayer() {
+    this.onExit();
   }
 
   handleRemoteKey(normalizedKey) {
-    if (this.skipOverlay && this.skipOverlay.handleKey(normalizedKey)) {
-      return true;
-    }
+    if (this.destroyed) return false;
+    if (this._anyDrawerOpen()) return false;
+    if (this.skipOverlay && this.skipOverlay.handleKey(normalizedKey)) return true;
+    if (this.upNextOverlay && this.upNextOverlay.visible) return false;
 
     if (normalizedKey === RemoteKey.BACK) {
-      if (this.controls && this.controls.isVisible) {
+      if (this.controls && this.controls.visible) {
         this.controls.hide();
+      } else {
+        this._exitPlayer();
+      }
+      return true;
+    }
+
+    if (normalizedKey === RemoteKey.PLAY_PAUSE) {
+      this.togglePlayPause();
+      return true;
+    }
+    if (normalizedKey === RemoteKey.PLAY) {
+      this.adapter && this.adapter.play();
+      return true;
+    }
+    if (normalizedKey === RemoteKey.PAUSE) {
+      this.adapter && this.adapter.pause();
+      return true;
+    }
+    if (normalizedKey === RemoteKey.STOP) {
+      this._exitPlayer();
+      return true;
+    }
+    if (normalizedKey === RemoteKey.REWIND) {
+      this.controls && this.controls.show();
+      this._handleHoldSeek(-1);
+      return true;
+    }
+    if (normalizedKey === RemoteKey.FAST_FORWARD) {
+      this.controls && this.controls.show();
+      this._handleHoldSeek(1);
+      return true;
+    }
+    if (normalizedKey === RemoteKey.TRACK_PREV && this.previousEpisode) {
+      this._playAdjacentEpisode(this.previousEpisode);
+      return true;
+    }
+    if (normalizedKey === RemoteKey.TRACK_NEXT && this.nextEpisode) {
+      this._playAdjacentEpisode(this.nextEpisode);
+      return true;
+    }
+    if (normalizedKey === RemoteKey.CAPTION) {
+      this._openSubtitlesDrawer();
+      return true;
+    }
+    if (normalizedKey === RemoteKey.GUIDE && this.episodes.length > 0) {
+      this._openEpisodesDrawer();
+      return true;
+    }
+    if (normalizedKey === RemoteKey.INFO) {
+      if (this.controls.visible) {
+        this.controls.hide();
+      } else {
+        this.controls.show();
+        const pp = this.container.querySelector('#hud-btn-playpause');
+        if (pp) focusElement(pp);
+      }
+      return true;
+    }
+
+    if (this.controls && !this.controls.visible) {
+      if (normalizedKey === RemoteKey.LEFT) {
+        this._handleHoldSeek(-1);
         return true;
       }
-      this.destroy();
-      router.pop();
-      return true;
+      if (normalizedKey === RemoteKey.RIGHT) {
+        this._handleHoldSeek(1);
+        return true;
+      }
+      if (
+        normalizedKey === RemoteKey.ENTER ||
+        normalizedKey === RemoteKey.UP ||
+        normalizedKey === RemoteKey.DOWN
+      ) {
+        this.controls.show();
+        const pp = this.container.querySelector('#hud-btn-playpause');
+        if (pp) focusElement(pp);
+        return true;
+      }
+    } else if (this.controls) {
+      this.controls.resetAutoHide();
     }
 
-    if (normalizedKey === RemoteKey.PLAY_PAUSE || normalizedKey === RemoteKey.PLAY || normalizedKey === RemoteKey.PAUSE) {
-      if (this.adapter) this.adapter.togglePlayPause();
-      return true;
-    }
-
-    if (normalizedKey === RemoteKey.FAST_FORWARD) {
-      if (this.adapter) this.adapter.stepSeek(30);
-      return true;
-    }
-
-    if (normalizedKey === RemoteKey.REWIND) {
-      if (this.adapter) this.adapter.stepSeek(-10);
-      return true;
-    }
-
-    if (this.controls) {
-      this.controls.show();
-    }
     return false;
-  }
-
-  destroy() {
-    this.stopProgressReporting();
-    if (this.nextSecondSourceTimer) {
-      clearTimeout(this.nextSecondSourceTimer);
-      this.nextSecondSourceTimer = null;
-    }
-    if (this.syncPlayUnsubscribe) {
-      this.syncPlayUnsubscribe();
-      this.syncPlayUnsubscribe = null;
-    }
-    if (this.adapter) {
-      reportPlaybackStopped(this.itemId, this.currentSource?.Id, this.adapter.getCurrentTime() * TICKS_PER_MS);
-      this.adapter.destroy();
-      this.adapter = null;
-    }
-    if (this.controls) {
-      this.controls.destroy();
-      this.controls = null;
-    }
-    if (this.skipOverlay) {
-      this.skipOverlay.destroy();
-      this.skipOverlay = null;
-    }
-    if (this.upNextOverlay) {
-      this.upNextOverlay.destroy();
-      this.upNextOverlay = null;
-    }
-    if (this.episodesPanel) {
-      this.episodesPanel.destroy();
-      this.episodesPanel = null;
-    }
-    if (this.streamsPanel) {
-      this.streamsPanel.destroy();
-      this.streamsPanel = null;
-    }
   }
 }

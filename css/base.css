@@ -21,6 +21,7 @@
 
   --jellio-trending: #ff9800;
   --jellio-season-accent: var(--jellio-trending);
+  --jellio-accent: #f5f5f5;
 
   --jellio-overscan-x: 0px;
   --jellio-overscan-y: 0px;
@@ -65,6 +66,25 @@ body {
   background: #000000;
 }
 
+/* CRITICAL TIZEN HARDWARE VIDEO PLANE FIX:
+   Samsung AVPlay renders on a hardware overlay plane *beneath* WebKit/Chromium.
+   When playback is active, html/body/overscan-frame/screen must be transparent! */
+html.jellio-playback-mode,
+body.jellio-playback-mode,
+body.jellio-playback-mode .jellio-overscan-frame,
+body.jellio-playback-mode .jellio-app-root,
+body.jellio-playback-mode .jellio-screen,
+body.jellio-playback-mode #jellio-player-screen-root,
+body.jellio-playback-mode #jellio-live-player-root {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
+body.jellio-playback-mode .jellio-seasonal-canvas,
+body.jellio-playback-mode .jellio-seasonal-sky-canvas {
+  display: none !important;
+}
+
 .jellio-overscan-frame {
   position: absolute;
   top: var(--jellio-overscan-y);
@@ -73,15 +93,24 @@ body {
   right: var(--jellio-overscan-x);
   background: var(--jellio-bg);
   overflow: hidden;
+  zoom: var(--jellio-ui-scale);
 }
 
-.jellio-seasonal-canvas {
+.jellio-seasonal-canvas,
+.jellio-seasonal-sky-canvas {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
   pointer-events: none;
+}
+
+.jellio-seasonal-canvas {
   z-index: 1;
+}
+
+.jellio-seasonal-sky-canvas {
+  z-index: 3;
 }
 
 .jellio-app-root {
@@ -103,6 +132,19 @@ body {
   pointer-events: auto;
 }
 
+.jellio-announce-root {
+  position: absolute;
+  top: 24px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 185;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  pointer-events: none;
+}
+
 .jellio-toast-root {
   position: absolute;
   top: 36px;
@@ -118,7 +160,7 @@ body {
   position: absolute;
   inset: 0;
   z-index: 0;
-  background: #000000;
+  background: transparent;
   display: none;
 }
 
@@ -134,7 +176,83 @@ body {
   height: 100%;
   border: none;
   outline: none;
+}
+
+.jellio-avplayer {
+  background: transparent;
+}
+
+.jellio-html5-player {
   background: #000000;
+}
+
+.jellio-subtitle-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 40px 120px 84px;
+}
+
+/* Boot Splash matching BootSplashMark.kt */
+.jellio-boot-splash {
+  position: absolute;
+  inset: 0;
+  z-index: 250;
+  background: radial-gradient(circle at 50% 44%, #181818 0%, #0d0d0d 68%, #070707 100%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: opacity 280ms var(--jellio-ease-out);
+}
+
+.jellio-boot-splash.jellio-boot-splash-hidden {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.jellio-boot-splash-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+}
+
+.jellio-boot-splash-mark {
+  width: 112px;
+  height: 112px;
+  object-fit: contain;
+  animation: jellio-splash-pulse 1.8s ease-in-out infinite;
+}
+
+.jellio-boot-splash-title {
+  font-size: 32px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: #ffffff;
+}
+
+.jellio-boot-splash-sub {
+  font-size: 14px;
+  color: var(--jellio-text-secondary);
+}
+
+@keyframes jellio-splash-pulse {
+  0%, 100% { transform: scale(1); opacity: 0.96; }
+  50% { transform: scale(1.04); opacity: 1; }
+}
+
+@keyframes jellio-shimmer {
+  0% { background-position: -600px 0; }
+  100% { background-position: 600px 0; }
+}
+
+@keyframes jellio-spin {
+  to { transform: rotate(360deg); }
 }
 
 /* 10-foot focus styling */
@@ -142,19 +260,40 @@ body {
   outline: none;
   cursor: pointer;
   position: relative;
-  transition: transform 160ms var(--jellio-ease-out),
-              box-shadow 160ms var(--jellio-ease-out),
-              border-color 160ms var(--jellio-ease-out),
-              background-color 160ms var(--jellio-ease-out);
+  transition: transform 150ms var(--jellio-ease-out),
+              box-shadow 150ms var(--jellio-ease-out),
+              border-color 150ms var(--jellio-ease-out),
+              background-color 150ms var(--jellio-ease-out);
   transform: scale(1);
 }
 
 .jellio-focused {
   outline: none !important;
-  transform: scale(1.05) translateZ(0);
+  transform: scale(1.04) translateZ(0);
   z-index: 10;
   box-shadow: 0 12px 28px rgba(0, 0, 0, 0.65), 0 0 0 2.5px #ffffff;
 }
+
+/* Overscan calibration corner brackets */
+.jellio-overscan-brackets {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 220;
+}
+
+.jellio-overscan-corner {
+  position: absolute;
+  width: 44px;
+  height: 44px;
+  border-color: var(--jellio-trending);
+  border-style: solid;
+}
+
+.jellio-overscan-corner.tl { top: 8px; left: 8px; border-width: 4px 0 0 4px; border-top-left-radius: 6px; }
+.jellio-overscan-corner.tr { top: 8px; right: 8px; border-width: 4px 4px 0 0; border-top-right-radius: 6px; }
+.jellio-overscan-corner.bl { bottom: 8px; left: 8px; border-width: 0 0 4px 4px; border-bottom-left-radius: 6px; }
+.jellio-overscan-corner.br { bottom: 8px; right: 8px; border-width: 0 4px 4px 0; border-bottom-right-radius: 6px; }
 
 /* Reduced motion accessibility */
 .jellio-reduce-motion *,
@@ -200,4 +339,13 @@ body {
   font-weight: 600;
   background: rgba(255, 255, 255, 0.12);
   color: var(--jellio-secondary);
+}
+
+.jellio-spinner {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  border: 3px solid rgba(255, 255, 255, 0.18);
+  border-top-color: #ffffff;
+  animation: jellio-spin 0.8s linear infinite;
 }

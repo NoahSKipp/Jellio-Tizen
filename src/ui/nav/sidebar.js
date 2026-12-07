@@ -105,6 +105,12 @@ export class SidebarNav {
     const isSettingsActive = currentRoute && currentRoute.name === RouteName.SETTINGS;
     const settingsActiveClass = isSettingsActive ? ' jellio-active' : '';
 
+    // Dynamically scale item height between 44px and 64px so rail items never clip on TV
+    const totalCount = navItems.length + 1;
+    const availPx = 1080 - 48 - 16 - Math.max(0, navItems.length - 1) * 6;
+    const itemHeight = Math.max(44, Math.min(58, Math.floor(availPx / Math.max(1, totalCount))));
+    this.container.style.setProperty('--jellio-sidebar-item-h', `${itemHeight}px`);
+
     this.container.innerHTML = `
       <div class="jellio-sidebar-scroll">
         <div class="jellio-sidebar-items-list">
@@ -228,7 +234,9 @@ export class SidebarNav {
 
       const action = btn.getAttribute('data-action');
       if (action === 'profile') {
-        if (this.router) {
+        if (typeof this.onOpenAccountSwitcher === 'function') {
+          this.onOpenAccountSwitcher();
+        } else if (this.router) {
           this.router.switchTab(Route.Profile());
         }
         return;

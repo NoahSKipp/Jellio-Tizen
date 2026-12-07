@@ -89,5 +89,21 @@ test('Changelog version helpers', () => {
   assert.equal(isBigRelease('1.1.1'), false);
   assert.equal(isBigRelease('0.43.2'), false);
   assert.equal(Array.isArray(CHANGELOG_RELEASES), true);
-  assert.equal(CURRENT_CHANGELOG.version, '0.85.0');
+  assert.equal(CURRENT_CHANGELOG.version, '1.7.0');
+});
+
+test('Route.LibraryTab and Route.Service preserve route name and label fields', () => {
+  const libRoute = Route.LibraryTab('lib1', 'Movies', 'movies');
+  assert.equal(libRoute.name, RouteName.LIBRARY_TAB);
+  assert.equal(libRoute.libraryId, 'lib1');
+  assert.equal(libRoute.libraryName, 'Movies');
+  assert.equal(libRoute.collectionType, 'movies');
+  assert.equal(routesEqual(libRoute, Route.LibraryTab('lib1', 'Movies', 'movies')), true);
+  assert.equal(routesEqual(libRoute, Route.LibraryTab('lib2', 'Shows', 'tvshows')), false);
+
+  const svcRoute = Route.Service('Netflix');
+  assert.equal(svcRoute.name, RouteName.SERVICE);
+  assert.equal(svcRoute.serviceName, 'Netflix');
+  assert.equal(routesEqual(svcRoute, Route.Service('Netflix')), true);
+  assert.equal(routesEqual(svcRoute, Route.Service('Hulu')), false);
 });

@@ -1,4 +1,4 @@
-/* Fullscreen Player Shell */
+/* Fullscreen Player Shell 1:1 with Jellio-TV PlayerControls.kt & PlayerOverlays.kt */
 .jellio-player-overlay {
   position: absolute;
   inset: 0;
@@ -6,11 +6,17 @@
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  padding: 48px;
-  background: linear-gradient(180deg, rgba(0, 0, 0, 0.75) 0%, transparent 25%, transparent 75%, rgba(0, 0, 0, 0.85) 100%);
+  padding: 44px 56px 40px;
+  background: linear-gradient(
+    180deg,
+    rgba(0, 0, 0, 0.62) 0%,
+    transparent 24%,
+    transparent 58%,
+    rgba(0, 0, 0, 0.9) 100%
+  );
   opacity: 0;
   pointer-events: none;
-  transition: opacity 220ms var(--jellio-ease-out);
+  transition: opacity 200ms var(--jellio-ease-out);
 }
 
 .jellio-player-overlay.jellio-player-ui-visible {
@@ -18,42 +24,95 @@
   pointer-events: auto;
 }
 
-/* Header */
+/* Header & Top-Right PauseClock */
 .jellio-player-header {
   display: flex;
-  flex-direction: column;
-  gap: 6px;
+  justify-content: space-between;
+  align-items: flex-start;
+  width: 100%;
 }
 
 .jellio-player-title {
   font-size: 28px;
-  font-weight: 700;
+  font-weight: 800;
   color: var(--jellio-text);
+  text-shadow: 0 2px 10px rgba(0, 0, 0, 0.85);
 }
 
 .jellio-player-subtitle {
-  font-size: 18px;
+  font-size: 17px;
+  font-weight: 500;
   color: var(--jellio-text-secondary);
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.85);
 }
 
-/* Pause Metadata Overlay */
+.jellio-pause-clock {
+  font-size: 20px;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.9);
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.45);
+}
+
+/* Seek Flash Badge (Top-Center during Hold-to-Seek) */
+.jellio-seek-flash-badge {
+  position: absolute;
+  top: 44px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 10px 22px;
+  border-radius: 999px;
+  background: rgba(20, 20, 22, 0.92);
+  border: 1.5px solid rgba(255, 255, 255, 0.22);
+  color: #ffffff;
+  font-size: 18px;
+  font-weight: 800;
+  z-index: 96;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 150ms ease;
+}
+
+.jellio-seek-flash-badge.visible {
+  opacity: 1;
+}
+
+/* Pause Metadata Overlay ("You're watching" + ClearLogo + Overview) */
 .jellio-player-pause-meta {
   position: absolute;
-  top: 120px;
-  left: 48px;
-  max-width: 600px;
+  left: 56px;
+  bottom: 200px;
+  max-width: 680px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 10px;
   opacity: 0;
-  transition: opacity 200ms ease;
+  pointer-events: none;
+  transition: opacity 240ms ease;
+  z-index: 78;
 }
 
 .jellio-player-pause-meta.jellio-meta-visible {
   opacity: 1;
 }
 
-/* Center Transport Controls */
+.jellio-pause-eyebrow {
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--jellio-trending);
+}
+
+.jellio-pause-logo {
+  max-height: 92px;
+  max-width: 420px;
+  object-fit: contain;
+  object-position: left bottom;
+}
+
+/* Center Circular Transport Controls (56px / 68px / 96px matching PlayerControls.kt) */
 .jellio-player-center-controls {
   position: absolute;
   top: 50%;
@@ -61,15 +120,15 @@
   transform: translate(-50%, -50%);
   display: flex;
   align-items: center;
-  gap: 32px;
+  gap: 28px;
 }
 
 .jellio-transport-btn {
-  width: 64px;
-  height: 64px;
+  width: 68px;
+  height: 68px;
   border-radius: 50%;
-  background: rgba(26, 26, 26, 0.75);
-  border: 1px solid var(--jellio-border);
+  background: rgba(0, 0, 0, 0.52);
+  border: 2px solid rgba(255, 255, 255, 0.22);
   color: #ffffff;
   display: flex;
   align-items: center;
@@ -77,34 +136,57 @@
   cursor: pointer;
 }
 
+.jellio-transport-btn-sm {
+  width: 56px;
+  height: 56px;
+}
+
 .jellio-transport-btn-play {
-  width: 80px;
-  height: 80px;
-  background: var(--jellio-secondary);
-  color: #111111;
+  width: 96px;
+  height: 96px;
+  background: rgba(255, 255, 255, 0.18);
+  border: 2.5px solid rgba(255, 255, 255, 0.55);
+  color: #ffffff;
 }
 
 .jellio-transport-btn.jellio-focused {
-  background: #ffffff;
-  color: #111111;
-  transform: scale(1.15);
+  background: rgba(255, 255, 255, 0.35) !important;
+  color: #ffffff !important;
+  border: 3px solid #ffffff !important;
+  transform: scale(1.1) !important;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.7) !important;
 }
 
-/* Bottom Scrubber & Time */
+/* Bottom NuvioTV Layout: Title & Subtitle above SeekBar + Glassy Pill Capsule below */
 .jellio-player-bottom {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 14px;
   width: 100%;
+  margin-top: auto;
+}
+
+.jellio-player-bottom-meta {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 20px;
 }
 
 .jellio-player-scrubber-track {
   position: relative;
   width: 100%;
   height: 8px;
-  border-radius: 4px;
-  background: rgba(255, 255, 255, 0.25);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.24);
   cursor: pointer;
+  transition: height 140ms ease;
+}
+
+.jellio-player-scrubber-track.jellio-focused {
+  height: 12px;
+  box-shadow: 0 0 0 2px #ffffff !important;
+  transform: none !important;
 }
 
 .jellio-player-scrubber-buffer {
@@ -112,8 +194,8 @@
   top: 0;
   bottom: 0;
   left: 0;
-  background: rgba(255, 255, 255, 0.4);
-  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.38);
+  border-radius: 999px;
 }
 
 .jellio-player-scrubber-progress {
@@ -122,7 +204,7 @@
   bottom: 0;
   left: 0;
   background: var(--jellio-trending);
-  border-radius: 4px;
+  border-radius: 999px;
 }
 
 .jellio-player-scrubber-thumb {
@@ -133,81 +215,132 @@
   border-radius: 50%;
   background: #ffffff;
   transform: translate(-50%, -50%);
-  box-shadow: 0 0 10px rgba(0, 0, 0, 0.8);
+  box-shadow: 0 0 10px rgba(0, 0, 0, 0.85);
 }
 
 .jellio-player-time-row {
   display: flex;
   justify-content: space-between;
-  font-size: 15px;
+  font-size: 14px;
   font-weight: 600;
   color: var(--jellio-text-secondary);
 }
 
-/* Bottom Pill Buttons */
+/* Bottom Pill Capsule */
 .jellio-player-pills-row {
-  display: flex;
-  gap: 12px;
+  align-self: center;
+  display: inline-flex;
+  gap: 8px;
   justify-content: center;
   align-items: center;
+  padding: 6px 10px;
+  border-radius: 999px;
+  background: rgba(20, 20, 22, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.14);
 }
 
 .jellio-player-pill {
   padding: 8px 18px;
-  border-radius: 20px;
-  background: rgba(26, 26, 26, 0.85);
-  border: 1px solid var(--jellio-border);
+  border-radius: 999px;
+  background: transparent;
+  border: 1.5px solid transparent;
   color: var(--jellio-text);
   font-size: 14px;
   font-weight: 600;
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .jellio-player-pill.jellio-focused {
-  background: #ffffff;
-  color: #111111;
-  transform: scale(1.06);
+  background: #ffffff !important;
+  color: #0d0d0d !important;
+  transform: scale(1.04);
+  box-shadow: none !important;
+}
+
+/* Subtitle Cue Styling */
+.jellio-subtitle-cue {
+  max-width: 82%;
+  text-align: center;
+  font-weight: 600;
+  line-height: 1.35;
+  padding: 4px 14px;
+  border-radius: 8px;
+  white-space: pre-line;
 }
 
 /* Skip Intro / Up Next Prompt */
 .jellio-player-skip-prompt {
   position: absolute;
-  bottom: 120px;
-  right: 48px;
-  background: rgba(26, 26, 26, 0.95);
-  border: 1.5px solid var(--jellio-border);
-  padding: 14px 24px;
-  border-radius: 12px;
+  bottom: 152px;
+  right: 56px;
+  background: rgba(22, 22, 24, 0.94);
+  border: 1.5px solid rgba(255, 255, 255, 0.28);
+  padding: 13px 26px;
+  border-radius: 999px;
   font-size: 16px;
   font-weight: 700;
   color: var(--jellio-text);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.8);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.85);
+  z-index: 94;
 }
 
 .jellio-player-skip-prompt.jellio-focused {
-  background: #ffffff;
-  color: #111111;
-  border-color: #ffffff;
+  background: #ffffff !important;
+  color: #111111 !important;
+  border-color: #ffffff !important;
 }
 
-/* Failover & Playback Error Panel */
+/* Loading Backdrop Art Overlay (Initial load & Direct Play seek reload) */
+.jellio-player-loading-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 75;
+  background: #0d0d0d;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 20px;
+  transition: opacity 240ms ease;
+}
+
+.jellio-player-loading-backdrop.hidden {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.jellio-player-loading-art {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0.32;
+}
+
+/* Failover, SwitchingCard & Playback Error Panel */
 .jellio-player-error-panel {
   position: absolute;
   top: 50%;
   left: 50%;
   transform: translate(-50%, -50%);
-  background: var(--jellio-bg-elevated);
+  background: rgba(24, 24, 26, 0.96);
   padding: 36px 48px;
-  border-radius: 20px;
-  border: 1px solid var(--jellio-border);
+  border-radius: 22px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.9);
   display: flex;
   flex-direction: column;
   gap: 20px;
   align-items: center;
   text-align: center;
+  z-index: 110;
 }
 
-/* Player Side Drawers & Up Next Cards */
+/* Player Side Drawers & Up Next & EndScreen More Like This */
 .jellio-player-drawer-scrim {
   position: absolute;
   inset: 0;
@@ -218,20 +351,26 @@
 }
 
 .jellio-player-drawer {
-  width: 440px;
+  width: 480px;
   height: 100%;
-  background: var(--jellio-bg-elevated);
-  border-left: 1px solid var(--jellio-border);
-  padding: 40px 32px;
+  background: rgba(24, 24, 26, 0.98);
+  border-left: 1px solid rgba(255, 255, 255, 0.12);
+  padding: 36px 30px;
   display: flex;
   flex-direction: column;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+
+.jellio-player-drawer::-webkit-scrollbar {
+  display: none;
 }
 
 .jellio-drawer-item {
   padding: 12px 16px;
-  border-radius: 8px;
+  border-radius: 10px;
   background: rgba(255, 255, 255, 0.04);
-  border: 1px solid transparent;
+  border: 1.5px solid transparent;
   display: flex;
   flex-direction: column;
   cursor: pointer;
@@ -239,11 +378,11 @@
 
 .jellio-drawer-item.jellio-active-item {
   border-color: var(--jellio-trending);
-  background: rgba(255, 152, 0, 0.08);
+  background: rgba(255, 152, 0, 0.1);
 }
 
 .jellio-drawer-item.jellio-focused {
-  background: #ffffff;
+  background: #ffffff !important;
   color: #111111 !important;
 }
 
@@ -253,13 +392,92 @@
 
 .jellio-upnext-card {
   position: absolute;
-  bottom: 120px;
-  right: 48px;
-  background: var(--jellio-bg-elevated);
-  border: 1.5px solid var(--jellio-border);
-  padding: 16px 20px;
-  border-radius: 14px;
-  box-shadow: 0 16px 36px rgba(0, 0, 0, 0.85);
+  bottom: 140px;
+  right: 56px;
+  background: rgba(24, 24, 26, 0.96);
+  border: 1.5px solid rgba(255, 255, 255, 0.16);
+  padding: 18px 22px;
+  border-radius: 16px;
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.88);
   z-index: 95;
-  max-width: 480px;
+  max-width: 500px;
+}
+
+/* Fullscreen EndScreen with "More Like This" Row (v1.3.0 / v1.4.0) */
+.jellio-endscreen-full {
+  position: absolute;
+  inset: 0;
+  z-index: 98;
+  background: #0d0d0d;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  padding: 48px 56px 44px;
+  overflow: hidden;
+}
+
+.jellio-endscreen-backdrop {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0.42;
+  transition: opacity 320ms ease;
+}
+
+.jellio-endscreen-scrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    180deg,
+    rgba(13, 13, 13, 0.35) 0%,
+    rgba(13, 13, 13, 0.85) 55%,
+    #0d0d0d 100%
+  );
+}
+
+.jellio-endscreen-body {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+/* LivePlayer InfoBar & GuideSheet */
+.jellio-live-infobar {
+  position: absolute;
+  left: 56px;
+  right: 56px;
+  bottom: 44px;
+  z-index: 86;
+  background: rgba(20, 20, 22, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 18px;
+  padding: 20px 28px;
+  display: flex;
+  align-items: center;
+  gap: 22px;
+  box-shadow: 0 16px 48px rgba(0, 0, 0, 0.85);
+  transition: opacity 220ms ease, transform 220ms ease;
+}
+
+.jellio-live-infobar.hidden {
+  opacity: 0;
+  transform: translateY(16px);
+  pointer-events: none;
+}
+
+.jellio-live-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: #e53935;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
 }

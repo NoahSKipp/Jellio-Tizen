@@ -3,7 +3,9 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=1920, height=1080, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="description" content="Jellio for Samsung Tizen Smart TVs">
   <title>Jellio</title>
+  <link rel="icon" type="image/png" href="icon.png">
   <link rel="stylesheet" href="css/base.css">
   <link rel="stylesheet" href="css/nav.css">
   <link rel="stylesheet" href="css/components.css">
@@ -15,16 +17,29 @@
   <div id="jellio-player-mount" class="jellio-player-mount" aria-hidden="true">
     <object id="av-player" type="application/avplayer" class="jellio-avplayer" tabindex="-1"></object>
     <video id="html5-player" class="jellio-html5-player" playsinline tabindex="-1"></video>
+    <div id="jellio-subtitle-layer" class="jellio-subtitle-layer" aria-live="off"></div>
   </div>
 
   <div id="jellio-overscan-frame" class="jellio-overscan-frame">
-    <canvas id="jellio-seasonal-canvas" class="jellio-seasonal-canvas"></canvas>
+    <canvas id="jellio-seasonal-canvas" class="jellio-seasonal-canvas" width="1920" height="1080"></canvas>
 
     <div id="jellio-app-root" class="jellio-app-root"></div>
 
+    <canvas id="jellio-seasonal-sky-canvas" class="jellio-seasonal-sky-canvas" width="1920" height="1080"></canvas>
+
     <div id="jellio-overlay-root" class="jellio-overlay-root"></div>
 
+    <div id="jellio-announce-root" class="jellio-announce-root"></div>
+
     <div id="jellio-toast-root" class="jellio-toast-root"></div>
+
+    <div id="jellio-boot-splash" class="jellio-boot-splash">
+      <div class="jellio-boot-splash-inner">
+        <img src="assets/jellio-mark-animated.svg" alt="Jellio" class="jellio-boot-splash-mark">
+        <div class="jellio-boot-splash-title">Jellio</div>
+        <div class="jellio-boot-splash-sub" id="jellio-boot-splash-sub">Loading…</div>
+      </div>
+    </div>
   </div>
 
   <script type="module" src="./src/main.js"></script>

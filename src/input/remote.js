@@ -160,6 +160,53 @@ export function normalizeKey(e) {
   return null;
 }
 
+const NON_BINDABLE_CUSTOM_KEYS = new Set([
+  RemoteKey.UP,
+  RemoteKey.DOWN,
+  RemoteKey.LEFT,
+  RemoteKey.RIGHT,
+  RemoteKey.ENTER,
+]);
+
+export function isBindableCustomKey(rawCode, normalizedKey) {
+  if (!rawCode || rawCode === 13 || rawCode === 37 || rawCode === 38 || rawCode === 39 || rawCode === 40) {
+    return false;
+  }
+  if (normalizedKey && NON_BINDABLE_CUSTOM_KEYS.has(normalizedKey)) {
+    return false;
+  }
+  return true;
+}
+
+export function describeRemoteKey(rawCode, normalizedKey = null) {
+  const names = {
+    [RemoteKey.BACK]: 'Back / Return',
+    [RemoteKey.PLAY_PAUSE]: 'Play / Pause',
+    [RemoteKey.PLAY]: 'Play',
+    [RemoteKey.PAUSE]: 'Pause',
+    [RemoteKey.STOP]: 'Stop',
+    [RemoteKey.FAST_FORWARD]: 'Fast Forward',
+    [RemoteKey.REWIND]: 'Rewind',
+    [RemoteKey.TRACK_PREV]: 'Previous Track',
+    [RemoteKey.TRACK_NEXT]: 'Next Track',
+    [RemoteKey.RED]: 'Red (A)',
+    [RemoteKey.GREEN]: 'Green (B)',
+    [RemoteKey.YELLOW]: 'Yellow (C)',
+    [RemoteKey.BLUE]: 'Blue (D)',
+    [RemoteKey.INFO]: 'Info',
+    [RemoteKey.CAPTION]: 'Subtitles / CC',
+    [RemoteKey.CHANNEL_UP]: 'Channel Up',
+    [RemoteKey.CHANNEL_DOWN]: 'Channel Down',
+    [RemoteKey.TOOLS]: 'Tools / Settings',
+    [RemoteKey.GUIDE]: 'Guide',
+    [RemoteKey.SEARCH]: 'Search',
+  };
+  if (normalizedKey && names[normalizedKey]) return names[normalizedKey];
+  if (rawCode === 10009) return 'Return';
+  if (rawCode === 10182) return 'Exit';
+  return rawCode ? `Key #${rawCode}` : 'None';
+}
+
 export class LongPressDetector {
   constructor({ thresholdMs = 650, onSelect, onLongSelect } = {}) {
     this.thresholdMs = thresholdMs;
@@ -168,6 +215,15 @@ export class LongPressDetector {
     this.timer = null;
     this.longFired = false;
     this.isPressed = false;
+    this.swallowNextKeyUp = false;
+  }
+
+  consumeNextKeyUp() {
+    this.swallowNextKeyUp = true;
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
   }
 
   handleKeyDown(normalizedKey, rawEvent) {
@@ -182,11 +238,13 @@ export class LongPressDetector {
     }
     this.isPressed = true;
     this.longFired = false;
+    this.swallowNextKeyUp = false;
     if (this.timer) {
       clearTimeout(this.timer);
     }
     this.timer = setTimeout(() => {
       this.longFired = true;
+      this.swallowNextKeyUp = true;
       if (typeof this.onLongSelect === 'function') {
         this.onLongSelect();
       }
@@ -197,6 +255,16 @@ export class LongPressDetector {
   handleKeyUp(normalizedKey) {
     if (normalizedKey !== RemoteKey.ENTER) {
       return false;
+    }
+    if (this.swallowNextKeyUp) {
+      this.swallowNextKeyUp = false;
+      this.isPressed = false;
+      this.longFired = false;
+      if (this.timer) {
+        clearTimeout(this.timer);
+        this.timer = null;
+      }
+      return true;
     }
     if (!this.isPressed) {
       return false;
@@ -222,6 +290,7 @@ export class LongPressDetector {
     }
     this.longFired = false;
     this.isPressed = false;
+    this.swallowNextKeyUp = false;
   }
 }
 
@@ -270,6 +339,8 @@ export class QuickHubKeyGate {
 
   isTargetEvent(rawCode, normalizedKey) {
     if (this.button === QuickHubButton.NONE) return false;
+    // Never hijack Enter or D-pad for Quick Hub
+    if (normalizedKey && NON_BINDABLE_CUSTOM_KEYS.has(normalizedKey)) return false;
     if (this.button === QuickHubButton.BACK) return normalizedKey === RemoteKey.BACK;
     if (this.button === QuickHubButton.PLAY_PAUSE) {
       return normalizedKey === RemoteKey.PLAY_PAUSE || normalizedKey === RemoteKey.PLAY || normalizedKey === RemoteKey.PAUSE;
@@ -279,7 +350,7 @@ export class QuickHubKeyGate {
     if (this.button === QuickHubButton.YELLOW) return normalizedKey === RemoteKey.YELLOW;
     if (this.button === QuickHubButton.BLUE) return normalizedKey === RemoteKey.BLUE;
     if (this.button === QuickHubButton.CUSTOM) {
-      return rawCode === this.customKeyCode && this.customKeyCode !== 0;
+      return rawCode === this.customKeyCode && this.customKeyCode !== 0 && isBindableCustomKey(rawCode, normalizedKey);
     }
     return false;
   }
@@ -292,9 +363,17 @@ export class QuickHubKeyGate {
 
   onKeyDown(rawCode, normalizedKey, available = true, hubOpen = false) {
     if (this.isRecording) {
+      if (normalizedKey === RemoteKey.BACK) {
+        this.stopRecording();
+        return { action: 'CONSUME' };
+      }
+      if (!isBindableCustomKey(rawCode, normalizedKey)) {
+        return { action: 'CONSUME' };
+      }
       if (typeof this.onRecordedKey === 'function') {
         const handled = this.onRecordedKey(rawCode, normalizedKey);
         if (handled) {
+          this.swallowedCodes.add(rawCode);
           this.stopRecording();
           return { action: 'CONSUME' };
         }
@@ -359,7 +438,7 @@ export class QuickHubKeyGate {
 
   onKeyUp(rawCode, normalizedKey) {
     if (this.isRecording) {
-      return { action: 'PASS' };
+      return { action: 'CONSUME' };
     }
 
     if (this.swallowedCodes.has(rawCode)) {
@@ -408,6 +487,13 @@ export class RemoteInputEngine {
     onFastForward,
     onRewind,
     onColorKey,
+    onChannelUp,
+    onChannelDown,
+    onInfo,
+    onCaption,
+    onGuide,
+    onTrackPrev,
+    onTrackNext,
     onQuickHub,
     quickHubGate,
   } = {}) {
@@ -420,6 +506,13 @@ export class RemoteInputEngine {
     this.onFastForward = onFastForward;
     this.onRewind = onRewind;
     this.onColorKey = onColorKey;
+    this.onChannelUp = onChannelUp;
+    this.onChannelDown = onChannelDown;
+    this.onInfo = onInfo;
+    this.onCaption = onCaption;
+    this.onGuide = onGuide;
+    this.onTrackPrev = onTrackPrev;
+    this.onTrackNext = onTrackNext;
     this.onQuickHub = onQuickHub;
     this.quickHubGate = quickHubGate || new QuickHubKeyGate({ onToggle: onQuickHub });
 
@@ -437,17 +530,37 @@ export class RemoteInputEngine {
     this.isQuickHubOpen = false;
     this.onKeyDownBound = this.handleKeyDown.bind(this);
     this.onKeyUpBound = this.handleKeyUp.bind(this);
+    this.onBlurBound = () => {
+      this.longPressDetector.reset();
+      this.quickHubGate.resetState();
+    };
+  }
+
+  consumeNextKeyUp() {
+    this.longPressDetector.consumeNextKeyUp();
   }
 
   attach(target = window) {
     registerTizenKeys();
     target.addEventListener('keydown', this.onKeyDownBound);
     target.addEventListener('keyup', this.onKeyUpBound);
+    if (typeof target.addEventListener === 'function') {
+      target.addEventListener('blur', this.onBlurBound);
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', this.onBlurBound);
+    }
   }
 
   detach(target = window) {
     target.removeEventListener('keydown', this.onKeyDownBound);
     target.removeEventListener('keyup', this.onKeyUpBound);
+    if (typeof target.removeEventListener === 'function') {
+      target.removeEventListener('blur', this.onBlurBound);
+    }
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', this.onBlurBound);
+    }
     this.longPressDetector.reset();
     this.quickHubGate.resetState();
   }
@@ -455,6 +568,15 @@ export class RemoteInputEngine {
   handleKeyDown(e) {
     const rawCode = e.keyCode || e.which;
     const normalizedKey = normalizeKey(e);
+
+    // Allow native typing inside text/password/search inputs for non-navigation keys
+    const activeTag = typeof document !== 'undefined' && document.activeElement
+      ? (document.activeElement.tagName || '').toUpperCase()
+      : '';
+    const isTextInput = activeTag === 'INPUT' || activeTag === 'TEXTAREA';
+    if (isTextInput && e.key && e.key.length === 1 && rawCode !== 13) {
+      return;
+    }
 
     const gateResult = this.quickHubGate.onKeyDown(
       rawCode,
@@ -491,12 +613,17 @@ export class RemoteInputEngine {
     ) {
       e.preventDefault();
       if (typeof this.onNavigate === 'function') {
-        this.onNavigate(normalizedKey);
+        this.onNavigate(normalizedKey, e);
       }
       return;
     }
 
     if (normalizedKey === RemoteKey.BACK) {
+      if (isTextInput && e.key === 'Backspace') {
+        // Let Backspace edit input value when non-empty
+        const val = document.activeElement.value || '';
+        if (val.length > 0) return;
+      }
       e.preventDefault();
       if (typeof this.onBack === 'function') {
         this.onBack();
@@ -520,13 +647,55 @@ export class RemoteInputEngine {
 
     if (normalizedKey === RemoteKey.FAST_FORWARD) {
       e.preventDefault();
-      if (typeof this.onFastForward === 'function') this.onFastForward();
+      if (typeof this.onFastForward === 'function') this.onFastForward(e);
       return;
     }
 
     if (normalizedKey === RemoteKey.REWIND) {
       e.preventDefault();
-      if (typeof this.onRewind === 'function') this.onRewind();
+      if (typeof this.onRewind === 'function') this.onRewind(e);
+      return;
+    }
+
+    if (normalizedKey === RemoteKey.CHANNEL_UP) {
+      e.preventDefault();
+      if (typeof this.onChannelUp === 'function') this.onChannelUp();
+      return;
+    }
+
+    if (normalizedKey === RemoteKey.CHANNEL_DOWN) {
+      e.preventDefault();
+      if (typeof this.onChannelDown === 'function') this.onChannelDown();
+      return;
+    }
+
+    if (normalizedKey === RemoteKey.INFO) {
+      e.preventDefault();
+      if (typeof this.onInfo === 'function') this.onInfo();
+      return;
+    }
+
+    if (normalizedKey === RemoteKey.CAPTION) {
+      e.preventDefault();
+      if (typeof this.onCaption === 'function') this.onCaption();
+      return;
+    }
+
+    if (normalizedKey === RemoteKey.GUIDE) {
+      e.preventDefault();
+      if (typeof this.onGuide === 'function') this.onGuide();
+      return;
+    }
+
+    if (normalizedKey === RemoteKey.TRACK_PREV) {
+      e.preventDefault();
+      if (typeof this.onTrackPrev === 'function') this.onTrackPrev();
+      return;
+    }
+
+    if (normalizedKey === RemoteKey.TRACK_NEXT) {
+      e.preventDefault();
+      if (typeof this.onTrackNext === 'function') this.onTrackNext();
       return;
     }
 
@@ -557,6 +726,16 @@ export class RemoteInputEngine {
       e.preventDefault();
       if (normalizedKey === RemoteKey.BACK && typeof this.onBack === 'function') {
         this.onBack();
+      } else if (
+        (normalizedKey === RemoteKey.PLAY_PAUSE || normalizedKey === RemoteKey.PLAY || normalizedKey === RemoteKey.PAUSE) &&
+        typeof this.onPlayPause === 'function'
+      ) {
+        this.onPlayPause(normalizedKey);
+      } else if (
+        (normalizedKey === RemoteKey.RED || normalizedKey === RemoteKey.GREEN || normalizedKey === RemoteKey.YELLOW || normalizedKey === RemoteKey.BLUE) &&
+        typeof this.onColorKey === 'function'
+      ) {
+        this.onColorKey(normalizedKey);
       }
       return;
     }
@@ -567,3 +746,12 @@ export class RemoteInputEngine {
     }
   }
 }
+
+export function isBackKey(e) {
+  return normalizeKey(e) === RemoteKey.BACK;
+}
+
+export function isEnterKey(e) {
+  return normalizeKey(e) === RemoteKey.ENTER;
+}
+

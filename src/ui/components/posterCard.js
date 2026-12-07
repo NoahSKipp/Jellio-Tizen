@@ -177,13 +177,13 @@ export function posterBackdropCandidates(item, maxWidth = 800, episodeStill = fa
   return urls;
 }
 
-export function posterLogoCandidates(item, maxWidth = 400, series = null) {
+export function posterLogoCandidates(item, maxWidth = 1200, series = null) {
   if (!item) return [];
   const urls = [];
   const seen = new Set();
   const add = (id, tag, type) => {
     if (!id) return;
-    const url = getImageUrl(id, tag || null, type, maxWidth);
+    const url = getImageUrl(id, tag || null, type, maxWidth, { quality: 100 });
     if (url && !seen.has(url)) {
       seen.add(url);
       urls.push(url);
@@ -212,6 +212,12 @@ export function posterLogoCandidates(item, maxWidth = 400, series = null) {
   return urls;
 }
 
+export function animateCardShatter(cardEl) {
+  if (!cardEl || !cardEl.classList) return Promise.resolve();
+  cardEl.classList.add('jellio-card-shattering');
+  return new Promise((resolve) => setTimeout(resolve, 300));
+}
+
 export function renderPosterCard(item, options = {}) {
   const {
     aspectRatio = CardAspectRatio.PORTRAIT,
@@ -223,9 +229,13 @@ export function renderPosterCard(item, options = {}) {
     onFocus = null,
     onOptionsClick = null,
     onLongSelect = null,
+    onStartOver = null,
+    onChooseStream = null,
+    onGoToDetails = null,
     onToggleWatchlist = null,
     onToggleWatched = null,
     onRemoveFromRow = null,
+    removeLabel = null,
     onAddToFriendWatchlist = null,
     userImageUrl = null,
   } = options;
@@ -234,6 +244,7 @@ export function renderPosterCard(item, options = {}) {
   const card = document.createElement('div');
   card.className = `jellio-poster-card ${isLandscape ? 'jellio-card-landscape' : 'jellio-card-portrait'}`;
   card.setAttribute('data-focusable', 'true');
+  card.setAttribute('tabindex', '-1');
   card.setAttribute('data-item-id', item ? item.Id : '');
 
   const title = (item && (item.Name || item.SeriesName)) || 'Untitled';
@@ -485,7 +496,7 @@ export function renderPosterCard(item, options = {}) {
   // Focus & Blur Event Listeners
   card.addEventListener('focus', () => {
     if (typeof onFocus === 'function' && item) {
-      onFocus(item);
+      onFocus(item, card);
     }
     if (canExpand && !isLandscape) {
       expandTimer = setTimeout(() => {
@@ -500,7 +511,7 @@ export function renderPosterCard(item, options = {}) {
 
   card.addEventListener('mouseenter', () => {
     if (typeof onFocus === 'function' && item) {
-      onFocus(item);
+      onFocus(item, card);
     }
     if (canExpand && !isLandscape) {
       expandTimer = setTimeout(() => {
@@ -523,11 +534,11 @@ export function renderPosterCard(item, options = {}) {
   // Context menu / long press options trigger
   const triggerContextMenu = () => {
     if (typeof onOptionsClick === 'function') {
-      onOptionsClick(item);
+      onOptionsClick(item, card);
       return;
     }
     if (typeof onLongSelect === 'function') {
-      onLongSelect(item);
+      onLongSelect(item, card);
       return;
     }
 
@@ -535,15 +546,36 @@ export function renderPosterCard(item, options = {}) {
     const isPlayed = Boolean(item && item.UserData && item.UserData.Played);
 
     const actions = [];
+    if (typeof onStartOver === 'function' && item && item.UserData && item.UserData.PlaybackPositionTicks > 0) {
+      actions.push({
+        label: t('menu_start_over', 'Start Over'),
+        onClick: () => onStartOver(item),
+      });
+    }
+
+    if (typeof onChooseStream === 'function') {
+      actions.push({
+        label: t('menu_choose_stream', 'Play Manually / Choose Stream'),
+        onClick: () => onChooseStream(item),
+      });
+    }
+
     actions.push({
       label: t('menu_go_to_details', 'Go to Details'),
-      onClick: () => onSelect(item),
+      onClick: () => {
+        if (typeof onGoToDetails === 'function') onGoToDetails(item);
+        else onSelect(item);
+      },
     });
 
     if (item && item.SeriesId) {
       actions.push({
         label: t('menu_go_to_series', 'Go to Series'),
-        onClick: () => onSelect({ Id: item.SeriesId, Type: 'Series' }),
+        onClick: () => {
+          const target = { Id: item.SeriesId, Type: 'Series', Name: item.SeriesName || '' };
+          if (typeof onGoToDetails === 'function') onGoToDetails(target);
+          else onSelect(target);
+        },
       });
     }
 
@@ -570,9 +602,12 @@ export function renderPosterCard(item, options = {}) {
 
     if (typeof onRemoveFromRow === 'function') {
       actions.push({
-        label: t('menu_remove_continue', 'Remove from Continue Watching'),
+        label: removeLabel || t('menu_remove_continue', 'Remove from Row'),
         danger: true,
-        onClick: () => onRemoveFromRow(item),
+        onClick: async () => {
+          await animateCardShatter(card);
+          onRemoveFromRow(item, card);
+        },
       });
     }
 
@@ -601,9 +636,13 @@ export function renderPosterRow(section, options = {}) {
     onFocus = null,
     onItemOptions = null,
     onTitleClick = null,
+    onStartOver = null,
+    onChooseStream = null,
+    onGoToDetails = null,
     onToggleWatchlist = null,
     onToggleWatched = null,
     onRemoveFromRow = null,
+    removeLabel = null,
     onAddToFriendWatchlist = null,
     progress = false,
     userImageUrl = null,
@@ -641,11 +680,15 @@ export function renderPosterRow(section, options = {}) {
       progress,
       userImageUrl,
       onSelect: handleSelect,
-      onFocus: handleFocus ? (it) => handleFocus(it, card) : null,
+      onFocus: handleFocus ? (it, cardEl) => handleFocus(it, cardEl || card) : null,
       onOptionsClick: onItemOptions,
+      onStartOver,
+      onChooseStream,
+      onGoToDetails,
       onToggleWatchlist,
       onToggleWatched,
       onRemoveFromRow,
+      removeLabel,
       onAddToFriendWatchlist,
     });
     track.appendChild(card);
@@ -703,11 +746,15 @@ export function renderPosterRow(section, options = {}) {
                   progress,
                   userImageUrl,
                   onSelect: handleSelect,
-                  onFocus: handleFocus ? (focusedIt) => handleFocus(focusedIt, card) : null,
+                  onFocus: handleFocus ? (focusedIt, cardEl) => handleFocus(focusedIt, cardEl || card) : null,
                   onOptionsClick: onItemOptions,
+                  onStartOver,
+                  onChooseStream,
+                  onGoToDetails,
                   onToggleWatchlist,
                   onToggleWatched,
                   onRemoveFromRow,
+                  removeLabel,
                   onAddToFriendWatchlist,
                 });
                 if (expandBtn) track.insertBefore(card, expandBtn);

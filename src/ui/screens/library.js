@@ -21,6 +21,7 @@ import {
   renderPosterRow,
 } from '../components/posterCard.js';
 import { focusFirstIn, focusElement, pushFocusTrap, popFocusTrap } from '../../input/spatialNav.js';
+import { renderErrorState } from '../components/errorState.js';
 
 export const SORT_ORDERS = [
   { label: 'Name (A-Z)', sortBy: 'SortName', sortOrder: 'Ascending' },
@@ -320,7 +321,17 @@ export class LibraryScreen {
 
       focusFirstIn(contentArea);
     } catch (err) {
-      console.warn('LibraryScreen: failed to load library items', err);
+      if (this.isDestroyed || !this.container) return;
+      const contentArea = this.container.querySelector('#library-content-area');
+      if (contentArea) {
+        contentArea.innerHTML = '';
+        contentArea.appendChild(renderErrorState({
+          title: `Could not load ${this.activeLibraryName || 'Library'}`,
+          detail: (err && err.message) || 'Check your server connection and try again.',
+          onRetry: () => this.render(this.container, this.activeLibraryId),
+        }));
+        focusFirstIn(contentArea);
+      }
     }
   }
 

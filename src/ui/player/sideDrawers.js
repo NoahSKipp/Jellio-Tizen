@@ -1,413 +1,599 @@
-// Side drawers for 10-foot player: Episode drawer, Stream switcher, Audio, Subtitles, Speed, and Sleep timer.
+/**
+ * Player Side Drawers
+ * Port of Jellio-TV PlayerMenus.kt:
+ * - EpisodesPanel (season selector chips + episode thumbnails)
+ * - StreamsPanel (Ready & Edition badges + stream switch)
+ * - SubtitleDrawer (track picker + size/color/edge/position + live offset sync ms)
+ * - AudioDrawer (track picker + audio delay ms + dialogue boost + passthrough)
+ * - SleepDrawer (sleep timer options)
+ * - ReactionDrawer (Group Watch emoji reactions)
+ */
+import { getImageUrl } from '../../data/api.js';
+import { isSourceReady, sourceResolutionLabel, sourceAudioLabel } from '../overlays/streamPicker.js';
+import { detectSourceEdition } from '../../runtime/editions.js';
+import { PlayerPrefs } from '../../data/prefs.js';
 import { focusFirstIn, pushFocusTrap, popFocusTrap } from '../../input/spatialNav.js';
-import { sourceResolutionLabel, sourceAudioLabel, sourceBitrateLabel } from '../overlays/streamPicker.js';
+import { isBackKey } from '../../input/remote.js';
 
-export class EpisodesPanel {
-  constructor(options = {}) {
-    this.options = options;
-    this.parentEl = options.parentEl || null;
-    this.seasons = options.seasons || [];
-    this.episodes = options.episodes || [];
-    this.currentSeasonId = options.currentSeasonId || null;
-    this.currentEpisodeId = options.currentEpisodeId || null;
-
-    this.onSelectEpisode = options.onSelectEpisode || null;
-    this.onSelectSeason = options.onSelectSeason || null;
-    this.onClose = options.onClose || null;
-
-    this.container = null;
-    this.isOpen = false;
-  }
-
-  mount(parentEl) {
-    this.parentEl = parentEl;
-  }
-
-  setSeasons(seasons) {
-    this.seasons = seasons || [];
-    if (!this.currentSeasonId && this.seasons.length > 0) {
-      this.currentSeasonId = this.seasons[0].Id;
-    }
-  }
-
-  setEpisodes(episodes) {
-    this.episodes = episodes || [];
-    if (this.isOpen) {
-      this.renderEpisodesList();
-    }
-  }
-
-  open() {
-    if (!this.parentEl || this.isOpen) return;
-    this.isOpen = true;
-
-    const scrim = document.createElement('div');
-    scrim.className = 'jellio-player-drawer-scrim';
-    scrim.id = 'jellio-episodes-drawer';
-    this.container = scrim;
-
-    scrim.innerHTML = `
-      <div class="jellio-player-drawer" data-focus-trap="true">
-        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px;">
-          <h2 style="font-size: 24px; font-weight: 700; color: var(--jellio-text);">Episodes</h2>
-          <button class="jellio-btn" data-focusable="true" id="episodes-drawer-close">Close</button>
-        </div>
-
-        ${this.seasons.length > 1 ? `
-          <div style="display: flex; gap: 8px; overflow-x: auto; padding-bottom: 12px; margin-bottom: 16px;" id="episodes-seasons-row">
-            ${this.seasons.map((s) => `
-              <button class="jellio-btn ${s.Id === this.currentSeasonId ? 'jellio-btn-primary' : ''}" data-focusable="true" data-season-id="${s.Id}">
-                ${this.escape(s.Name || `Season ${s.IndexNumber}`)}
-              </button>
-            `).join('')}
-          </div>
-        ` : ''}
-
-        <div style="display: flex; flex-direction: column; gap: 10px; overflow-y: auto; flex: 1;" id="episodes-list-container"></div>
-      </div>
-    `;
-
-    this.parentEl.appendChild(scrim);
-    this.bindEvents();
-    this.renderEpisodesList();
-
-    pushFocusTrap(scrim, () => this.close());
-  }
-
-  bindEvents() {
-    if (!this.container) return;
-
-    const closeBtn = this.container.querySelector('#episodes-drawer-close');
-    if (closeBtn) {
-      closeBtn.addEventListener('click', () => this.close());
-    }
-
-    const seasonBtns = this.container.querySelectorAll('[data-season-id]');
-    seasonBtns.forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const seasonId = btn.getAttribute('data-season-id');
-        this.currentSeasonId = seasonId;
-        seasonBtns.forEach((b) => b.classList.remove('jellio-btn-primary'));
-        btn.classList.add('jellio-btn-primary');
-        if (typeof this.onSelectSeason === 'function') {
-          this.onSelectSeason(seasonId);
-        }
-      });
-    });
-
-    this.container.addEventListener('click', (e) => {
-      if (e.target === this.container) {
-        this.close();
-      }
-    });
-  }
-
-  renderEpisodesList() {
-    if (!this.container) return;
-    const listEl = this.container.querySelector('#episodes-list-container');
-    if (!listEl) return;
-
-    listEl.innerHTML = '';
-
-    if (this.episodes.length === 0) {
-      listEl.innerHTML = '<div style="color: var(--jellio-text-secondary); font-size: 15px; padding: 16px 0;">No episodes loaded</div>';
-      return;
-    }
-
-    this.episodes.forEach((ep) => {
-      const isCurrent = ep.Id === this.currentEpisodeId;
-      const isPlayed = Boolean(ep.UserData?.Played);
-      const posTicks = ep.UserData?.PlaybackPositionTicks || 0;
-      const runtimeTicks = ep.RunTimeTicks || 0;
-      const progressPercent = runtimeTicks > 0 ? Math.min(100, Math.round((posTicks / runtimeTicks) * 100)) : 0;
-
-      const itemEl = document.createElement('div');
-      itemEl.className = 'jellio-drawer-item';
-      itemEl.setAttribute('data-focusable', 'true');
-      itemEl.setAttribute('data-episode-id', ep.Id);
-      if (isCurrent) itemEl.classList.add('jellio-active-item');
-
-      itemEl.innerHTML = `
-        <div style="display: flex; justify-content: space-between; align-items: center; width: 100%;">
-          <div style="font-weight: 700; font-size: 15px; color: var(--jellio-text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1;">
-            ${ep.IndexNumber !== undefined ? `${ep.IndexNumber}. ` : ''}${this.escape(ep.Name || 'Episode')}
-          </div>
-          ${isPlayed ? '<span style="color: var(--jellio-trending); font-size: 14px; margin-left: 8px;">✓</span>' : ''}
-        </div>
-        ${progressPercent > 0 && !isPlayed ? `
-          <div style="width: 100%; height: 3px; background: rgba(255,255,255,0.2); border-radius: 2px; margin-top: 6px; overflow: hidden;">
-            <div style="width: ${progressPercent}%; height: 100%; background: var(--jellio-trending);"></div>
-          </div>
-        ` : ''}
-      `;
-
-      itemEl.addEventListener('click', () => {
-        this.close();
-        if (typeof this.onSelectEpisode === 'function') {
-          this.onSelectEpisode(ep.Id);
-        }
-      });
-
-      listEl.appendChild(itemEl);
-    });
-
-    focusFirstIn(this.container);
-  }
-
-  close() {
-    if (!this.isOpen) return;
-    this.isOpen = false;
-    popFocusTrap(this.container);
-    if (this.container && this.container.parentNode) {
-      this.container.parentNode.removeChild(this.container);
-    }
-    this.container = null;
-    if (typeof this.onClose === 'function') {
-      this.onClose();
-    }
-  }
-
-  destroy() {
-    this.close();
-  }
-
-  escape(str) {
-    if (!str) return '';
-    return String(str)
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
-  }
-}
-
-export class StreamsPanel {
-  constructor(options = {}) {
-    this.options = options;
-    this.parentEl = options.parentEl || null;
-    this.sources = options.sources || [];
-    this.currentSourceId = options.currentSourceId || null;
-
-    this.onSelectSource = options.onSelectSource || null;
-    this.onClose = options.onClose || null;
-
-    this.container = null;
-    this.isOpen = false;
-  }
-
-  mount(parentEl) {
-    this.parentEl = parentEl;
-  }
-
-  setSources(sources, currentSourceId = null) {
-    this.sources = sources || [];
-    if (currentSourceId) this.currentSourceId = currentSourceId;
-    if (this.isOpen) {
-      this.renderSourcesList();
-    }
-  }
-
-  open() {
-    if (!this.parentEl || this.isOpen) return;
-    this.isOpen = true;
-
-    const scrim = document.createElement('div');
-    scrim.className = 'jellio-player-drawer-scrim';
-    scrim.id = 'jellio-streams-drawer';
-    this.container = scrim;
-
-    scrim.innerHTML = `
-      <div class="jellio-player-drawer" data-focus-trap="true">
-        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px;">
-          <h2 style="font-size: 24px; font-weight: 700; color: var(--jellio-text);">Streams</h2>
-          <button class="jellio-btn" data-focusable="true" id="streams-drawer-close">Close</button>
-        </div>
-
-        <div style="display: flex; flex-direction: column; gap: 12px; overflow-y: auto; flex: 1;" id="streams-list-container"></div>
-      </div>
-    `;
-
-    this.parentEl.appendChild(scrim);
-
-    const closeBtn = scrim.querySelector('#streams-drawer-close');
-    if (closeBtn) {
-      closeBtn.addEventListener('click', () => this.close());
-    }
-
-    scrim.addEventListener('click', (e) => {
-      if (e.target === scrim) {
-        this.close();
-      }
-    });
-
-    this.renderSourcesList();
-    pushFocusTrap(scrim, () => this.close());
-  }
-
-  renderSourcesList() {
-    if (!this.container) return;
-    const listEl = this.container.querySelector('#streams-list-container');
-    if (!listEl) return;
-
-    listEl.innerHTML = '';
-
-    if (this.sources.length === 0) {
-      listEl.innerHTML = '<div style="color: var(--jellio-text-secondary); font-size: 15px; padding: 16px 0;">No alternative streams found</div>';
-      return;
-    }
-
-    this.sources.forEach((source, index) => {
-      const isCurrent = source.Id === this.currentSourceId || (!this.currentSourceId && index === 0);
-      const resLabel = sourceResolutionLabel(source);
-      const audioLabel = sourceAudioLabel(source);
-      const bitrate = sourceBitrateLabel(source);
-      const isDirectPlay = Boolean(source.SupportsDirectPlay !== false && !source.RequiresTranscoding);
-
-      const itemEl = document.createElement('div');
-      itemEl.className = 'jellio-drawer-item';
-      itemEl.setAttribute('data-focusable', 'true');
-      itemEl.setAttribute('data-source-id', source.Id);
-      if (isCurrent) itemEl.classList.add('jellio-active-item');
-
-      itemEl.innerHTML = `
-        <div style="display: flex; justify-content: space-between; align-items: center; width: 100%;">
-          <div style="display: flex; gap: 8px; align-items: center;">
-            <span class="jellio-badge" style="font-size: 12px;">${this.escape(resLabel)}</span>
-            <span style="font-size: 14px; font-weight: 700; color: var(--jellio-text);">${this.escape(source.Name || `Source ${index + 1}`)}</span>
-          </div>
-          ${isCurrent ? '<span style="color: var(--jellio-trending); font-weight: 700; font-size: 14px;">ACTIVE</span>' : ''}
-        </div>
-        <div style="display: flex; gap: 8px; align-items: center; margin-top: 6px; font-size: 12px; color: var(--jellio-text-secondary);">
-          <span>${this.escape(audioLabel)}</span>
-          ${bitrate ? `<span>- ${this.escape(bitrate)}</span>` : ''}
-          <span style="margin-left: auto; color: ${isDirectPlay ? '#4caf50' : '#ff9800'}; font-weight: 600;">
-            ${isDirectPlay ? 'Direct Play' : 'Transcode'}
-          </span>
-        </div>
-      `;
-
-      itemEl.addEventListener('click', () => {
-        this.close();
-        if (typeof this.onSelectSource === 'function') {
-          this.onSelectSource(source);
-        }
-      });
-
-      listEl.appendChild(itemEl);
-    });
-
-    focusFirstIn(this.container);
-  }
-
-  close() {
-    if (!this.isOpen) return;
-    this.isOpen = false;
-    popFocusTrap(this.container);
-    if (this.container && this.container.parentNode) {
-      this.container.parentNode.removeChild(this.container);
-    }
-    this.container = null;
-    if (typeof this.onClose === 'function') {
-      this.onClose();
-    }
-  }
-
-  destroy() {
-    this.close();
-  }
-
-  escape(str) {
-    if (!str) return '';
-    return String(str)
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
-  }
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
 }
 
 export class SimpleListDrawer {
-  constructor({ title, items = [], selectedId = null, onSelect, onClose }) {
-    this.title = title;
-    this.items = items;
-    this.selectedId = selectedId;
-    this.onSelect = onSelect;
-    this.onClose = onClose;
+  constructor(containerOrOptions = {}, maybeOptions = {}) {
+    let container = null;
+    let options = containerOrOptions || {};
+    if (containerOrOptions && typeof containerOrOptions.appendChild === 'function' && !containerOrOptions.parentEl && !containerOrOptions.title) {
+      container = containerOrOptions;
+      options = maybeOptions || {};
+    }
+
+    this.options = options;
+    this.parentEl = options.parentEl || container || null;
     this.container = null;
-    this.isOpen = false;
+    this.title = options.title || '';
+    this.visible = false;
+    this.onClose = options.onClose || (() => {});
+    this._keyHandler = this._handleKeyDown.bind(this);
   }
 
-  open(parentEl) {
-    if (!parentEl || this.isOpen) return;
-    this.isOpen = true;
+  get isOpen() {
+    return this.visible;
+  }
+
+  set isOpen(v) {
+    this.visible = !!v;
+  }
+
+  _host() {
+    return this.parentEl || (typeof document !== 'undefined' ? (document.getElementById('jellio-overlay-root') || document.body) : null);
+  }
+
+  _openHtml(innerHtml) {
+    this.close(false);
+    this.visible = true;
 
     const scrim = document.createElement('div');
-    scrim.className = 'jellio-player-drawer-scrim';
-    this.container = scrim;
-
+    scrim.className = 'jellio-quickhub-scrim';
+    scrim.id = 'jellio-player-drawer-scrim';
     scrim.innerHTML = `
-      <div class="jellio-player-drawer" data-focus-trap="true">
-        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px;">
-          <h2 style="font-size: 24px; font-weight: 700; color: var(--jellio-text);">${this.escape(this.title)}</h2>
-          <button class="jellio-btn" data-focusable="true" id="simple-drawer-close">Close</button>
+      <div class="jellio-quickhub-panel" id="jellio-player-drawer-panel" style="padding:28px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:20px;">
+          <h2 style="font-size:22px;font-weight:800;color:#fff;">${escapeHtml(this.title)}</h2>
+          <button type="button" class="jellio-btn jellio-btn-secondary" data-focusable="true" id="drawer-close-btn">Close</button>
         </div>
-        <div style="display: flex; flex-direction: column; gap: 8px; overflow-y: auto; flex: 1;" id="simple-drawer-items"></div>
+        <div id="drawer-content-host" style="flex:1;overflow-y:auto;">${innerHtml}</div>
       </div>
     `;
 
-    parentEl.appendChild(scrim);
-
-    const closeBtn = scrim.querySelector('#simple-drawer-close');
-    if (closeBtn) closeBtn.addEventListener('click', () => this.close());
     scrim.addEventListener('click', (e) => {
-      if (e.target === scrim) this.close();
+      if (e.target === scrim) this.close(true);
     });
 
-    const listEl = scrim.querySelector('#simple-drawer-items');
-    this.items.forEach((item) => {
-      const isSelected = item.id === this.selectedId;
-      const row = document.createElement('div');
-      row.className = 'jellio-drawer-item';
-      row.setAttribute('data-focusable', 'true');
-      if (isSelected) row.classList.add('jellio-active-item');
+    this.container = scrim;
+    const host = this._host();
+    if (host) host.appendChild(scrim);
 
-      row.innerHTML = `
-        <span style="font-weight: 600; font-size: 15px; color: var(--jellio-text);">${this.escape(item.label)}</span>
-        ${isSelected ? '<span style="color: var(--jellio-trending); font-weight: 700;">✓</span>' : ''}
-      `;
+    const closeBtn = scrim.querySelector('#drawer-close-btn');
+    if (closeBtn) closeBtn.addEventListener('click', () => this.close(true));
 
-      row.addEventListener('click', () => {
-        this.close();
-        if (typeof this.onSelect === 'function') {
-          this.onSelect(item.id, item);
-        }
-      });
-      listEl.appendChild(row);
-    });
-
-    pushFocusTrap(scrim, () => this.close());
+    const panel = scrim.querySelector('#jellio-player-drawer-panel');
+    if (panel) pushFocusTrap(panel);
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('keydown', this._keyHandler, true);
+    }
     focusFirstIn(scrim);
   }
 
-  close() {
-    if (!this.isOpen) return;
-    this.isOpen = false;
-    popFocusTrap(this.container);
-    if (this.container && this.container.parentNode) {
-      this.container.parentNode.removeChild(this.container);
-    }
-    this.container = null;
-    if (typeof this.onClose === 'function') {
-      this.onClose();
+  open(innerHtml) {
+    if (typeof innerHtml === 'string') {
+      this._openHtml(innerHtml);
     }
   }
 
-  escape(str) {
-    if (!str) return '';
-    return String(str)
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
+  _handleKeyDown(e) {
+    if (!this.visible) return;
+    if (isBackKey(e)) {
+      e.preventDefault();
+      e.stopPropagation();
+      this.close(true);
+    }
+  }
+
+  close(notify = false) {
+    const wasVisible = this.visible;
+    this.visible = false;
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('keydown', this._keyHandler, true);
+    }
+    if (this.container) {
+      popFocusTrap();
+      this.container.remove();
+      this.container = null;
+    }
+    if (wasVisible && notify && this.onClose) this.onClose();
+  }
+}
+
+export class EpisodesPanel extends SimpleListDrawer {
+  constructor(containerOrOptions = {}, maybeOptions = {}) {
+    const isParentDom = containerOrOptions && typeof containerOrOptions.appendChild === 'function' && !containerOrOptions.parentEl;
+    const opts = isParentDom ? maybeOptions : containerOrOptions;
+    super(containerOrOptions, Object.assign({ title: 'Episodes' }, opts));
+    this.seasons = opts.seasons || [];
+    this.episodes = opts.episodes || [];
+    this.currentSeasonId = opts.currentSeasonId || null;
+    this.currentEpisodeId = opts.currentEpisodeId || null;
+    this.onSelectEpisode = opts.onSelectEpisode || (() => {});
+    this.onSwitchSeason = opts.onSwitchSeason || null;
+  }
+
+  open(params = {}) {
+    return this.show(params);
+  }
+
+  show(params = {}) {
+    const episodes = params.episodes || this.episodes || [];
+    const seasons = params.seasons || this.seasons || [];
+    const currentSeasonId = params.currentSeasonId !== undefined ? params.currentSeasonId : this.currentSeasonId;
+    const currentEpisodeId = params.currentEpisodeId !== undefined ? params.currentEpisodeId : this.currentEpisodeId;
+
+    this.episodes = episodes;
+    this.seasons = seasons;
+    this.currentSeasonId = currentSeasonId;
+    this.currentEpisodeId = currentEpisodeId;
+
+    const seasonChips = seasons.length > 1 ? `
+      <div style="display:flex;gap:8px;overflow-x:auto;margin-bottom:14px;">
+        ${seasons.map((s) => `
+          <button type="button" class="jellio-edition-pill ${s.Id === currentSeasonId ? 'active' : ''}" data-focusable="true" data-drawer-season-id="${escapeHtml(s.Id)}">
+            ${escapeHtml(s.Name || `Season ${s.IndexNumber}`)}
+          </button>
+        `).join('')}
+      </div>
+    ` : '';
+
+    const epList = episodes.map((ep, idx) => {
+      const active = ep.Id === currentEpisodeId;
+      const thumbUrl = getImageUrl(ep.Id, ep.ImageTags && ep.ImageTags.Primary, 'Primary', 320);
+      return `
+        <button
+          type="button"
+          class="jellio-btn ${active ? 'jellio-btn-primary' : 'jellio-btn-secondary'}"
+          data-focusable="true"
+          data-episode-id="${escapeHtml(ep.Id)}"
+          style="display:flex;gap:12px;align-items:center;width:100%;text-align:left;padding:10px;margin-bottom:10px;border-radius:12px;"
+        >
+          <div style="width:110px;height:62px;border-radius:8px;background:#111 url('${thumbUrl}') center/cover no-repeat;flex-shrink:0;"></div>
+          <div style="flex:1;min-width:0;">
+            <div style="font-size:14px;font-weight:700;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+              ${ep.IndexNumber != null ? `E${ep.IndexNumber}: ` : ''}${escapeHtml(ep.Name || `Episode ${idx + 1}`)}
+            </div>
+            <div style="font-size:12px;color:var(--jellio-text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+              ${escapeHtml(ep.Overview || '')}
+            </div>
+          </div>
+        </button>
+      `;
+    }).join('');
+
+    this._openHtml(seasonChips);
+    const listHost = this.container && this.container.querySelector('#drawer-content-host');
+
+    this.container.querySelectorAll('[data-drawer-season-id]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sid = btn.getAttribute('data-drawer-season-id');
+        if (this.onSwitchSeason && sid) this.onSwitchSeason(sid);
+      });
+    });
+
+    if (listHost) {
+      episodes.forEach((ep, idx) => {
+        const active = ep.Id === currentEpisodeId;
+        const thumbUrl = getImageUrl(ep.Id, ep.ImageTags && ep.ImageTags.Primary, 'Primary', 320);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `jellio-btn ${active ? 'jellio-btn-primary' : 'jellio-btn-secondary'}`;
+        btn.setAttribute('data-focusable', 'true');
+        btn.setAttribute('data-episode-id', ep.Id);
+        btn.style.cssText = 'display:flex;gap:12px;align-items:center;width:100%;text-align:left;padding:10px;margin-bottom:10px;border-radius:12px;';
+        btn.innerHTML = `
+          <span style="width:110px;height:62px;border-radius:8px;background:#111 url('${thumbUrl}') center/cover no-repeat;flex-shrink:0;display:block;"></span>
+          <span style="flex:1;min-width:0;display:block;">
+            <span style="font-size:14px;font-weight:700;color:#fff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block;">
+              ${ep.IndexNumber != null ? `E${ep.IndexNumber}: ` : ''}${escapeHtml(ep.Name || `Episode ${idx + 1}`)}
+            </span>
+            <span style="font-size:12px;color:var(--jellio-text-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block;">
+              ${escapeHtml(ep.Overview || '')}
+            </span>
+          </span>
+        `;
+        btn.addEventListener('click', () => {
+          this.close(false);
+          this.onSelectEpisode(ep.Id, ep);
+        });
+        listHost.appendChild(btn);
+      });
+    }
+    focusFirstIn(this.container);
+  }
+}
+
+export class StreamsPanel extends SimpleListDrawer {
+  constructor(containerOrOptions = {}, maybeOptions = {}) {
+    const isParentDom = containerOrOptions && typeof containerOrOptions.appendChild === 'function' && !containerOrOptions.parentEl;
+    const opts = isParentDom ? maybeOptions : containerOrOptions;
+    super(containerOrOptions, Object.assign({ title: 'Streams' }, opts));
+    this.sources = opts.sources || [];
+    this.currentSourceId = opts.currentSourceId || null;
+    this.onSelectSource = opts.onSelectSource || (() => {});
+  }
+
+  open(params = {}) {
+    return this.show(params);
+  }
+
+  show(params = {}) {
+    const sources = params.sources || this.sources || [];
+    const currentSourceId = params.currentSourceId !== undefined ? params.currentSourceId : this.currentSourceId;
+    this.sources = sources;
+    this.currentSourceId = currentSourceId;
+
+    this._openHtml(sources.length === 0 ? '<p style="color:var(--jellio-text-secondary);">No streams available.</p>' : '');
+    const listHost = this.container && this.container.querySelector('#drawer-content-host');
+
+    if (listHost) {
+      sources.forEach((src, idx) => {
+        const active = src.Id === currentSourceId;
+        const ready = isSourceReady(src);
+        const edition = detectSourceEdition(src);
+        const res = sourceResolutionLabel(src);
+        const audio = sourceAudioLabel(src);
+        const id = src.Id || String(idx);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = `jellio-btn ${active ? 'jellio-btn-primary' : 'jellio-btn-secondary'}`;
+        btn.setAttribute('data-focusable', 'true');
+        btn.setAttribute('data-source-id', id);
+        btn.style.cssText = 'display:flex;flex-direction:column;align-items:flex-start;width:100%;text-align:left;padding:12px 14px;margin-bottom:10px;border-radius:12px;';
+        btn.innerHTML = `
+          <span style="font-size:14px;font-weight:700;color:#fff;width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block;">
+            ${escapeHtml(src.Name || `Stream ${idx + 1}`)}
+          </span>
+          <span style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;">
+            ${ready ? `<span class="jellio-badge" style="color:#2ecc71;border-color:rgba(46,204,113,0.4);">Ready</span>` : ''}
+            <span class="jellio-badge">${escapeHtml(res)}</span>
+            ${audio ? `<span class="jellio-badge">${escapeHtml(audio)}</span>` : ''}
+            ${edition !== 'Standard' ? `<span class="jellio-badge">${escapeHtml(edition)}</span>` : ''}
+          </span>
+        `;
+        btn.addEventListener('click', () => {
+          this.close(false);
+          this.onSelectSource(src);
+        });
+        listHost.appendChild(btn);
+      });
+    }
+    focusFirstIn(this.container);
+  }
+}
+
+export class SubtitleDrawer extends SimpleListDrawer {
+  constructor(containerOrOptions = {}, maybeOptions = {}) {
+    const isParentDom = containerOrOptions && typeof containerOrOptions.appendChild === 'function' && !containerOrOptions.parentEl;
+    const opts = isParentDom ? maybeOptions : containerOrOptions;
+    super(containerOrOptions, Object.assign({ title: 'Subtitles & Sync' }, opts));
+    this.onSelectTrack = opts.onSelectTrack || (() => {});
+    this.onStyleChange = opts.onStyleChange || (() => {});
+    this.onOffsetChange = opts.onOffsetChange || (() => {});
+  }
+
+  open(params = {}) {
+    return this.show(params);
+  }
+
+  show({ itemId = null, tracks = [], activeTrackKey = 'off' } = {}) {
+    const renderBody = () => {
+      const curStyle = PlayerPrefs.getSubtitleStyle();
+      const curOffset = PlayerPrefs.getSubtitleOffsetMs(itemId);
+      const tracksHtml = [
+        `<button type="button" class="jellio-btn ${activeTrackKey === 'off' ? 'jellio-btn-primary' : 'jellio-btn-secondary'}" data-focusable="true" data-sub-key="off" style="width:100%;text-align:left;margin-bottom:8px;">Off</button>`,
+        ...tracks.map((tr) => `
+          <button type="button" class="jellio-btn ${activeTrackKey === tr.key ? 'jellio-btn-primary' : 'jellio-btn-secondary'}" data-focusable="true" data-sub-key="${escapeHtml(tr.key)}" style="width:100%;text-align:left;margin-bottom:8px;">
+            ${escapeHtml(tr.label || 'Subtitle')}
+          </button>
+        `),
+      ].join('');
+
+      const sizes = ['small', 'normal', 'large', 'xlarge'];
+      const colors = ['white', 'yellow', 'cyan', 'green'];
+      const edges = ['outline', 'shadow', 'none'];
+      const positions = ['bottom', 'low', 'high'];
+
+      return `
+        <div style="margin-bottom:18px;">
+          <div style="font-size:13px;font-weight:700;color:var(--jellio-text-secondary);margin-bottom:8px;">SUBTITLE TRACK</div>
+          ${tracksHtml}
+        </div>
+        <div style="margin-bottom:16px;">
+          <div style="font-size:13px;font-weight:700;color:var(--jellio-text-secondary);margin-bottom:8px;">TIMING SYNC (${curOffset >= 0 ? '+' : ''}${curOffset} ms)</div>
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="jellio-btn jellio-btn-secondary" data-focusable="true" data-offset-delta="-100" style="flex:1;">-100ms</button>
+            <button type="button" class="jellio-btn jellio-btn-secondary" data-focusable="true" data-offset-reset="true">Reset</button>
+            <button type="button" class="jellio-btn jellio-btn-secondary" data-focusable="true" data-offset-delta="100" style="flex:1;">+100ms</button>
+          </div>
+        </div>
+        <div style="margin-bottom:14px;">
+          <div style="font-size:13px;font-weight:700;color:var(--jellio-text-secondary);margin-bottom:8px;">SIZE</div>
+          <div style="display:flex;gap:8px;">
+            ${sizes.map((s) => `<button type="button" class="jellio-edition-pill ${curStyle.size === s ? 'active' : ''}" data-focusable="true" data-sub-size="${s}">${s}</button>`).join('')}
+          </div>
+        </div>
+        <div style="margin-bottom:14px;">
+          <div style="font-size:13px;font-weight:700;color:var(--jellio-text-secondary);margin-bottom:8px;">COLOR</div>
+          <div style="display:flex;gap:8px;">
+            ${colors.map((c) => `<button type="button" class="jellio-edition-pill ${curStyle.color === c ? 'active' : ''}" data-focusable="true" data-sub-color="${c}">${c}</button>`).join('')}
+          </div>
+        </div>
+        <div style="margin-bottom:14px;">
+          <div style="font-size:13px;font-weight:700;color:var(--jellio-text-secondary);margin-bottom:8px;">EDGE</div>
+          <div style="display:flex;gap:8px;">
+            ${edges.map((e) => `<button type="button" class="jellio-edition-pill ${curStyle.edge === e ? 'active' : ''}" data-focusable="true" data-sub-edge="${e}">${e}</button>`).join('')}
+          </div>
+        </div>
+        <div>
+          <div style="font-size:13px;font-weight:700;color:var(--jellio-text-secondary);margin-bottom:8px;">POSITION</div>
+          <div style="display:flex;gap:8px;">
+            ${positions.map((p) => `<button type="button" class="jellio-edition-pill ${curStyle.position === p ? 'active' : ''}" data-focusable="true" data-sub-pos="${p}">${p}</button>`).join('')}
+          </div>
+        </div>
+      `;
+    };
+
+    const mountAndBind = () => {
+      this._openHtml(renderBody());
+      this.container.querySelectorAll('[data-sub-key]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const key = btn.getAttribute('data-sub-key');
+          this.onSelectTrack(key);
+          this.close(true);
+        });
+      });
+      this.container.querySelectorAll('[data-offset-delta]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const delta = parseInt(btn.getAttribute('data-offset-delta'), 10);
+          const next = PlayerPrefs.getSubtitleOffsetMs(itemId) + delta;
+          PlayerPrefs.setSubtitleOffsetMs(itemId, next);
+          this.onOffsetChange(next);
+          mountAndBind();
+        });
+      });
+      const resetBtn = this.container.querySelector('[data-offset-reset]');
+      if (resetBtn) {
+        resetBtn.addEventListener('click', () => {
+          PlayerPrefs.setSubtitleOffsetMs(itemId, 0);
+          this.onOffsetChange(0);
+          mountAndBind();
+        });
+      }
+      this.container.querySelectorAll('[data-sub-size]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          PlayerPrefs.setSubtitleSize(btn.getAttribute('data-sub-size'));
+          this.onStyleChange(PlayerPrefs.getSubtitleStyle());
+          mountAndBind();
+        });
+      });
+      this.container.querySelectorAll('[data-sub-color]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          PlayerPrefs.setSubtitleColor(btn.getAttribute('data-sub-color'));
+          this.onStyleChange(PlayerPrefs.getSubtitleStyle());
+          mountAndBind();
+        });
+      });
+      this.container.querySelectorAll('[data-sub-edge]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          PlayerPrefs.setSubtitleEdge(btn.getAttribute('data-sub-edge'));
+          this.onStyleChange(PlayerPrefs.getSubtitleStyle());
+          mountAndBind();
+        });
+      });
+      this.container.querySelectorAll('[data-sub-pos]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          PlayerPrefs.setSubtitlePosition(btn.getAttribute('data-sub-pos'));
+          this.onStyleChange(PlayerPrefs.getSubtitleStyle());
+          mountAndBind();
+        });
+      });
+    };
+
+    mountAndBind();
+  }
+}
+
+export class AudioDrawer extends SimpleListDrawer {
+  constructor(containerOrOptions = {}, maybeOptions = {}) {
+    const isParentDom = containerOrOptions && typeof containerOrOptions.appendChild === 'function' && !containerOrOptions.parentEl;
+    const opts = isParentDom ? maybeOptions : containerOrOptions;
+    super(containerOrOptions, Object.assign({ title: 'Audio & Enhancement' }, opts));
+    this.onSelectTrack = opts.onSelectTrack || (() => {});
+    this.onBoostChange = opts.onBoostChange || (() => {});
+    this.onDelayChange = opts.onDelayChange || (() => {});
+  }
+
+  open(params = {}) {
+    return this.show(params);
+  }
+
+  show({ tracks = [], activeIndex = 0 } = {}) {
+    const renderBody = () => {
+      const boost = PlayerPrefs.getDialogueBoost();
+      const delayMs = PlayerPrefs.getAudioDelayMs();
+      const passthrough = PlayerPrefs.getAudioPassthrough();
+
+      const tracksHtml = (tracks || []).map((tr, i) => {
+        const idx = tr.index != null ? tr.index : i;
+        const active = idx === activeIndex;
+        return `
+          <button type="button" class="jellio-btn ${active ? 'jellio-btn-primary' : 'jellio-btn-secondary'}" data-focusable="true" data-audio-idx="${idx}" style="width:100%;text-align:left;margin-bottom:8px;">
+            ${escapeHtml(tr.label || `Audio Track ${i + 1}`)}
+          </button>
+        `;
+      }).join('');
+
+      return `
+        <div style="margin-bottom:18px;">
+          <div style="font-size:13px;font-weight:700;color:var(--jellio-text-secondary);margin-bottom:8px;">AUDIO TRACK</div>
+          ${tracksHtml || '<div style="color:var(--jellio-text-secondary);">Default audio track</div>'}
+        </div>
+        <div style="margin-bottom:16px;">
+          <div style="font-size:13px;font-weight:700;color:var(--jellio-text-secondary);margin-bottom:8px;">DIALOGUE BOOST</div>
+          <button type="button" class="jellio-btn ${boost ? 'jellio-btn-primary' : 'jellio-btn-secondary'}" data-focusable="true" id="audio-dialogue-boost-btn" style="width:100%;">
+            Dialogue Boost: ${boost ? 'On' : 'Off'}
+          </button>
+        </div>
+        <div style="margin-bottom:16px;">
+          <div style="font-size:13px;font-weight:700;color:var(--jellio-text-secondary);margin-bottom:8px;">AUDIO DELAY (${delayMs} ms)</div>
+          <div style="display:flex;gap:8px;">
+            <button type="button" class="jellio-btn jellio-btn-secondary" data-focusable="true" data-delay-delta="-50" style="flex:1;">-50ms</button>
+            <button type="button" class="jellio-btn jellio-btn-secondary" data-focusable="true" data-delay-reset="true">0ms</button>
+            <button type="button" class="jellio-btn jellio-btn-secondary" data-focusable="true" data-delay-delta="50" style="flex:1;">+50ms</button>
+          </div>
+        </div>
+        <div>
+          <button type="button" class="jellio-btn ${passthrough ? 'jellio-btn-primary' : 'jellio-btn-secondary'}" data-focusable="true" id="audio-passthrough-btn" style="width:100%;">
+            HDMI Passthrough: ${passthrough ? 'On' : 'Off'}
+          </button>
+        </div>
+      `;
+    };
+
+    const mountAndBind = () => {
+      this._openHtml(renderBody());
+      this.container.querySelectorAll('[data-audio-idx]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const idx = parseInt(btn.getAttribute('data-audio-idx'), 10);
+          this.onSelectTrack(idx);
+          this.close(true);
+        });
+      });
+      const boostBtn = this.container.querySelector('#audio-dialogue-boost-btn');
+      if (boostBtn) {
+        boostBtn.addEventListener('click', () => {
+          const next = !PlayerPrefs.getDialogueBoost();
+          PlayerPrefs.setDialogueBoost(next);
+          this.onBoostChange(next);
+          mountAndBind();
+        });
+      }
+      this.container.querySelectorAll('[data-delay-delta]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const next = PlayerPrefs.getAudioDelayMs() + parseInt(btn.getAttribute('data-delay-delta'), 10);
+          PlayerPrefs.setAudioDelayMs(next);
+          this.onDelayChange(next);
+          mountAndBind();
+        });
+      });
+      const resetDelay = this.container.querySelector('[data-delay-reset]');
+      if (resetDelay) {
+        resetDelay.addEventListener('click', () => {
+          PlayerPrefs.setAudioDelayMs(0);
+          this.onDelayChange(0);
+          mountAndBind();
+        });
+      }
+      const ptBtn = this.container.querySelector('#audio-passthrough-btn');
+      if (ptBtn) {
+        ptBtn.addEventListener('click', () => {
+          PlayerPrefs.setAudioPassthrough(!PlayerPrefs.getAudioPassthrough());
+          mountAndBind();
+        });
+      }
+    };
+
+    mountAndBind();
+  }
+}
+
+export class SleepDrawer extends SimpleListDrawer {
+  constructor(containerOrOptions = {}, maybeOptions = {}) {
+    const isParentDom = containerOrOptions && typeof containerOrOptions.appendChild === 'function' && !containerOrOptions.parentEl;
+    const opts = isParentDom ? maybeOptions : containerOrOptions;
+    super(containerOrOptions, Object.assign({ title: 'Sleep Timer' }, opts));
+    this.onSelectOption = opts.onSelectOption || (() => {});
+  }
+
+  open(mode = 'off') {
+    return this.show(mode);
+  }
+
+  show(currentMode = 'off') {
+    const opts = [
+      { id: 'off', label: 'Off', minutes: 0 },
+      { id: '15', label: '15 minutes', minutes: 15 },
+      { id: '30', label: '30 minutes', minutes: 30 },
+      { id: '45', label: '45 minutes', minutes: 45 },
+      { id: '60', label: '60 minutes', minutes: 60 },
+      { id: '90', label: '90 minutes', minutes: 90 },
+      { id: 'end', label: 'End of this video', minutes: -1 },
+    ];
+    this._openHtml(opts.map((o) => `
+      <button type="button" class="jellio-btn ${currentMode === o.id ? 'jellio-btn-primary' : 'jellio-btn-secondary'}" data-focusable="true" data-sleep-id="${o.id}" style="width:100%;text-align:left;margin-bottom:10px;">
+        ${escapeHtml(o.label)}
+      </button>
+    `).join(''));
+
+    this.container.querySelectorAll('[data-sleep-id]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.getAttribute('data-sleep-id');
+        const found = opts.find((o) => o.id === id);
+        this.close(true);
+        if (found) this.onSelectOption(found);
+      });
+    });
+  }
+}
+
+export class ReactionDrawer extends SimpleListDrawer {
+  constructor(containerOrOptions = {}, maybeOptions = {}) {
+    const isParentDom = containerOrOptions && typeof containerOrOptions.appendChild === 'function' && !containerOrOptions.parentEl;
+    const opts = isParentDom ? maybeOptions : containerOrOptions;
+    super(containerOrOptions, Object.assign({ title: 'Group Watch Reactions' }, opts));
+    this.onSendReaction = opts.onSendReaction || (() => {});
+  }
+
+  open() {
+    return this.show();
+  }
+
+  show() {
+    const emojis = [
+      { code: '😂', label: 'Haha' },
+      { code: '😮', label: 'Whoa' },
+      { code: '🔥', label: 'Fire' },
+      { code: '❤️', label: 'Love' },
+      { code: '👏', label: 'Clap' },
+      { code: '😢', label: 'Sad' },
+    ];
+    this._openHtml(`
+      <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:12px;">
+        ${emojis.map((em) => `
+          <button type="button" class="jellio-btn jellio-btn-secondary" data-focusable="true" data-emoji="${em.code}" style="padding:18px;font-size:22px;">
+            ${em.code} <span style="font-size:14px;display:block;margin-top:4px;">${escapeHtml(em.label)}</span>
+          </button>
+        `).join('')}
+      </div>
+    `);
+
+    this.container.querySelectorAll('[data-emoji]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const emoji = btn.getAttribute('data-emoji');
+        this.close(true);
+        this.onSendReaction(emoji);
+      });
+    });
   }
 }

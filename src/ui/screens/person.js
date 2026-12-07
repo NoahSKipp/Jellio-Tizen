@@ -10,6 +10,7 @@ import {
   filterCreditsForDepartment,
 } from '../../runtime/personProfile.js';
 import { CardAspectRatio, renderPosterCard } from '../components/posterCard.js';
+import { renderErrorState } from '../components/errorState.js';
 import { focusFirstIn } from '../../input/spatialNav.js';
 
 export class PersonScreen {
@@ -29,13 +30,17 @@ export class PersonScreen {
     this.personId = personId;
     this.container.innerHTML = `
       <div class="jellio-screen" data-focus-group="person-screen">
-        <div class="jellio-screen-scroll" id="person-scroll-container" style="padding-top: 24px;">
-          <div class="jellio-person-header" id="person-header-box">
-            <img class="jellio-person-portrait" id="person-portrait" alt="Portrait" onerror="this.style.display='none'" />
-            <div style="flex: 1; display: flex; flex-direction: column; gap: 14px;">
-              <h1 class="jellio-title-hero" id="person-name" style="font-size: 40px;">Loading...</h1>
-              <div id="person-meta-chips" style="display: flex; gap: 8px; align-items: center; font-size: 13px;"></div>
-              <div class="jellio-person-bio" id="person-bio"></div>
+        <div class="jellio-screen-scroll" id="person-scroll-container">
+          <div class="jellio-person-hero" id="person-header-box">
+            <div class="jellio-person-hero-backdrop" id="person-hero-backdrop"></div>
+            <div class="jellio-person-hero-scrim"></div>
+            <div class="jellio-person-hero-inner">
+              <img class="jellio-person-portrait" id="person-portrait" alt="Portrait" onerror="this.style.display='none'" />
+              <div style="flex: 1; display: flex; flex-direction: column; gap: 14px;">
+                <h1 class="jellio-title-hero" id="person-name" style="font-size: 40px;">Loading...</h1>
+                <div id="person-meta-chips" style="display: flex; gap: 8px; align-items: center; font-size: 13px; flex-wrap: wrap;"></div>
+                <div class="jellio-person-bio" id="person-bio"></div>
+              </div>
             </div>
           </div>
 
@@ -88,13 +93,24 @@ export class PersonScreen {
 
       focusFirstIn(this.container);
     } catch (err) {
-      console.warn('PersonScreen: failed loading person', err);
+      if (this.isDestroyed || !this.container) return;
+      const scroll = this.container.querySelector('#person-scroll-container');
+      if (scroll) {
+        scroll.innerHTML = '';
+        scroll.appendChild(renderErrorState({
+          title: 'Could not load person details',
+          detail: (err && err.message) || 'Check your server connection and try again.',
+          onRetry: () => this.loadPerson(),
+        }));
+      }
+      focusFirstIn(this.container);
     }
   }
 
   renderHeader() {
     if (!this.container) return;
     const portraitEl = this.container.querySelector('#person-portrait');
+    const bgEl = this.container.querySelector('#person-hero-backdrop');
     const nameEl = this.container.querySelector('#person-name');
     const chipsEl = this.container.querySelector('#person-meta-chips');
     const bioEl = this.container.querySelector('#person-bio');
@@ -103,7 +119,11 @@ export class PersonScreen {
     nameEl.textContent = name;
 
     const imgTag = this.person.PrimaryImageTag || (this.person.ImageTags && this.person.ImageTags.Primary);
-    portraitEl.src = getImageUrl(this.personId, imgTag, 'Primary', 400);
+    const portraitUrl = getImageUrl(this.personId, imgTag, 'Primary', 400);
+    portraitEl.src = portraitUrl;
+    if (bgEl) {
+      bgEl.style.backgroundImage = `url('${portraitUrl}')`;
+    }
 
     const chips = [];
     if (this.details.birthday) {

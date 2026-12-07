@@ -71,14 +71,28 @@ export function popFocusTrap(container = null) {
 export function focusElement(el, { smoothScroll = true } = {}) {
   if (!el || !isElementFocusable(el)) return false;
 
-  if (currentFocusedElement && currentFocusedElement !== el) {
-    currentFocusedElement.classList.remove('jellio-focused');
-    currentFocusedElement.blur();
+  // Ensure non-button/non-input elements (e.g. poster card <div>s) are DOM-focusable so focusin/focus fire
+  if (typeof el.getAttribute === 'function' && el.getAttribute('tabindex') === null) {
+    if (typeof el.setAttribute === 'function') {
+      el.setAttribute('tabindex', '-1');
+    }
+  }
+
+  const prev = currentFocusedElement;
+  if (prev && prev !== el) {
+    prev.classList.remove('jellio-focused');
+    if (typeof prev.blur === 'function') prev.blur();
   }
 
   currentFocusedElement = el;
   el.classList.add('jellio-focused');
-  el.focus({ preventScroll: true });
+  if (typeof el.focus === 'function') {
+    try {
+      el.focus({ preventScroll: true });
+    } catch (_) {
+      el.focus();
+    }
+  }
 
   const group = typeof el.closest === 'function' ? el.closest('[data-focus-group]') : null;
   if (group) {
@@ -102,23 +116,53 @@ export function focusFirstIn(container) {
   return false;
 }
 
+const DIRECTION_ATTR = {
+  [Direction.UP]: 'data-focus-up',
+  [Direction.DOWN]: 'data-focus-down',
+  [Direction.LEFT]: 'data-focus-left',
+  [Direction.RIGHT]: 'data-focus-right',
+};
+
 export function moveFocus(direction) {
   const current = currentFocusedElement;
   const activeTrap = getActiveFocusTrap();
-  const scope = activeTrap ? activeTrap.container : document.body;
-
-  const candidates = Array.from(scope.querySelectorAll('[data-focusable="true"]'))
-    .filter((el) => isElementFocusable(el) && el !== current);
+  const scope = activeTrap ? activeTrap.container : (document.body || document);
 
   if (!current || !document.contains(current)) {
     return focusFirstIn(scope);
   }
 
+  // Explicit directional target override (e.g. Settings pane -> active category, Profile -> avatar)
+  const attrName = DIRECTION_ATTR[direction];
+  if (attrName && typeof current.getAttribute === 'function') {
+    const selector = current.getAttribute(attrName) ||
+      (typeof current.closest === 'function' && current.closest(`[${attrName}]`)
+        ? current.closest(`[${attrName}]`).getAttribute(attrName)
+        : null);
+    if (selector && scope && typeof scope.querySelector === 'function') {
+      const explicit = scope.querySelector(selector);
+      if (explicit && explicit !== current && isElementFocusable(explicit)) {
+        return focusElement(explicit);
+      }
+      if (explicit && typeof explicit.querySelector === 'function') {
+        const inner = explicit.querySelector('[data-focusable="true"]');
+        if (inner && inner !== current && isElementFocusable(inner)) {
+          return focusElement(inner);
+        }
+      }
+    }
+  }
+
+  // Horizontal row group memory when moving UP/DOWN into a saved group
+  const candidates = Array.from(scope.querySelectorAll('[data-focusable="true"]'))
+    .filter((el) => isElementFocusable(el) && el !== current);
+
   const currentRect = current.getBoundingClientRect();
   let bestCandidate = null;
   let minDistance = Infinity;
 
-  for (const candidate of candidates) {
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i];
     const candRect = candidate.getBoundingClientRect();
 
     if (!isInDirection(currentRect, candRect, direction)) {

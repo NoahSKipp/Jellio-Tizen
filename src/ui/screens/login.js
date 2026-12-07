@@ -1,5 +1,5 @@
-// Login screen with Multi-Step Flow: SERVER_ENTRY, PROFILE_PICKER, MANUAL, QUICK_CONNECT, FORGOT_USERNAME, FORGOT_PIN.
-// 1:1 port of Jellio-TV LoginScreen.kt.
+// Login screen with Multi-Step Flow: SERVER_ENTRY, PROFILE_PICKER, MANUAL, QUICK_CONNECT, FORGOT_URL, FORGOT_USERNAME, FORGOT_EMAIL_SENT, FORGOT_PIN.
+// 1:1 port of Jellio-TV LoginScreen.kt & LoginViewModel.kt (up to v1.7.0).
 import {
   cleanServerAddress,
   getSession,
@@ -7,6 +7,7 @@ import {
   getSavedAccounts,
   removeAccount,
   getOrCreateDeviceId,
+  LoginHandoff,
 } from '../../data/session.js';
 import {
   authenticateByName,
@@ -18,9 +19,13 @@ import {
   requestPasswordReset,
   redeemPasswordResetPin,
   getUserImageUrl,
+  getJellioAuthConfig,
+  checkSavedSession,
 } from '../../data/api.js';
 import { DisplayPreferences } from '../../data/prefs.js';
 import { setDisplayLanguage, getDisplayLanguage, t } from '../../runtime/i18n.js';
+import { ForgotPasswordMode, forgotPasswordFlowFor } from '../../runtime/forgotPassword.js';
+import { renderQrSvg } from '../../runtime/qrcode.js';
 import { focusFirstIn, focusElement, pushFocusTrap, popFocusTrap } from '../../input/spatialNav.js';
 
 // Ensure DisplayPreferences has setDisplayLanguage wired to i18n
@@ -29,11 +34,14 @@ if (typeof DisplayPreferences.setDisplayLanguage !== 'function') {
 }
 
 export const LoginMode = Object.freeze({
+  CHECKING: 'CHECKING',
   SERVER_ENTRY: 'SERVER_ENTRY',
   PROFILE_PICKER: 'PROFILE_PICKER',
   MANUAL: 'MANUAL',
   QUICK_CONNECT: 'QUICK_CONNECT',
+  FORGOT_URL: 'FORGOT_URL',
   FORGOT_USERNAME: 'FORGOT_USERNAME',
+  FORGOT_EMAIL_SENT: 'FORGOT_EMAIL_SENT',
   FORGOT_PIN: 'FORGOT_PIN',
 });
 
@@ -56,15 +64,25 @@ export function getAccountsForServer(server) {
 }
 
 export async function switchToAccount(account, onLoginSuccess) {
-  if (!account || !account.userId || !account.serverAddress) return false;
-  if (account.accessToken) {
-    setSession(account);
-    if (typeof onLoginSuccess === 'function') {
-      onLoginSuccess(account);
-    }
-    return true;
+  if (!account || !account.userId || !account.serverAddress) {
+    return { ok: false, reason: 'expired' };
   }
-  return false;
+  if (!account.accessToken) {
+    return { ok: false, reason: 'expired' };
+  }
+  const check = await checkSavedSession(account);
+  if (check.status === 'ok') {
+    const refreshed = {
+      ...account,
+      userName: (check.user && check.user.Name) || account.userName,
+    };
+    setSession(refreshed);
+    if (typeof onLoginSuccess === 'function') {
+      onLoginSuccess(refreshed);
+    }
+    return { ok: true, reason: 'ok' };
+  }
+  return { ok: false, reason: check.status };
 }
 
 // On-screen keyboard helper that binds to TV inputs and remote D-pad
@@ -278,17 +296,30 @@ export class LoginScreen {
   constructor(options = {}) {
     this.options = options;
     this.container = null;
-    this.mode = LoginMode.SERVER_ENTRY;
-    this.serverAddress = getLastServerAddress() || 'http://192.168.1.100:8096';
+    const handoff = LoginHandoff.get();
+    if (handoff) LoginHandoff.clear();
+
+    const lastServer = getLastServerAddress();
+    this.serverAddress = lastServer || 'http://192.168.1.100:8096';
     this.publicUsers = [];
-    this.rememberedAccounts = [];
-    this.manualPrefillUsername = '';
+    this.rememberedAccounts = lastServer ? getAccountsForServer(lastServer) : [];
+    this.authConfig = { forgotPasswordUrl: null, emailResetEnabled: false };
+    this.manualPrefillUsername = (handoff && handoff.username) || '';
+    this.mode = handoff && lastServer
+      ? LoginMode.MANUAL
+      : (this.rememberedAccounts.length > 0 ? LoginMode.PROFILE_PICKER : LoginMode.SERVER_ENTRY);
     this.quickConnectTimer = null;
     this.quickConnectSecret = null;
     this.quickConnectCode = null;
-    this.errorMessage = '';
+    this.errorMessage = (handoff && handoff.message) || options.initialNotice || '';
     this.statusMessage = '';
     this.isLoading = false;
+
+    if (lastServer) {
+      getJellioAuthConfig(lastServer).then((cfg) => {
+        this.authConfig = cfg;
+      }).catch(() => {});
+    }
   }
 
   destroy() {
@@ -339,7 +370,7 @@ export class LoginScreen {
     screenEl.setAttribute('data-focus-group', 'login-screen');
 
     const card = document.createElement('div');
-    card.style.width = '460px';
+    card.style.width = '480px';
     card.style.background = '#1A1A1A';
     card.style.borderRadius = '20px';
     card.style.padding = '36px 40px';
@@ -351,6 +382,9 @@ export class LoginScreen {
     card.appendChild(this.buildHeaderRow());
 
     switch (this.mode) {
+      case LoginMode.CHECKING:
+        card.appendChild(this.buildCheckingView());
+        break;
       case LoginMode.SERVER_ENTRY:
         card.appendChild(this.buildServerEntryForm());
         break;
@@ -364,8 +398,15 @@ export class LoginScreen {
       case LoginMode.QUICK_CONNECT:
         card.appendChild(this.buildQuickConnectView());
         break;
+      case LoginMode.FORGOT_URL:
+        card.style.width = '520px';
+        card.appendChild(this.buildForgotUrlView());
+        break;
       case LoginMode.FORGOT_USERNAME:
         card.appendChild(this.buildForgotUsernameForm());
+        break;
+      case LoginMode.FORGOT_EMAIL_SENT:
+        card.appendChild(this.buildForgotEmailSentView());
         break;
       case LoginMode.FORGOT_PIN:
         card.appendChild(this.buildForgotPinForm());
@@ -379,6 +420,16 @@ export class LoginScreen {
     this.container.appendChild(screenEl);
 
     focusFirstIn(card);
+  }
+
+  buildCheckingView() {
+    const wrap = document.createElement('div');
+    wrap.style.cssText = 'display: flex; flex-direction: column; align-items: center; gap: 16px; padding: 28px 0;';
+    wrap.innerHTML = `
+      <div class="jellio-spinner"></div>
+      <div style="font-size: 16px; font-weight: 600; color: #FFFFFF;">Signing in…</div>
+    `;
+    return wrap;
   }
 
   buildHeaderRow() {
@@ -402,11 +453,7 @@ export class LoginScreen {
     iconBox.style.display = 'flex';
     iconBox.style.alignItems = 'center';
     iconBox.style.justifyContent = 'center';
-    iconBox.innerHTML = `
-      <svg viewBox="0 0 24 24" style="width: 24px; height: 24px; fill: #FFFFFF;">
-        <path d="M21 3H3c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h5v2h8v-2h5c1.1 0 1.99-.9 1.99-2L23 5c0-1.1-.9-2-2-2zm0 14H3V5h18v12z"/>
-      </svg>
-    `;
+    iconBox.innerHTML = `<img src="icon.png" alt="Jellio" style="width: 32px; height: 32px; border-radius: 6px; object-fit: contain;" onerror="this.style.display='none'">`;
 
     const titles = document.createElement('div');
     titles.style.display = 'flex';
@@ -414,9 +461,9 @@ export class LoginScreen {
 
     const titleEl = document.createElement('div');
     titleEl.style.fontSize = '26px';
-    titleEl.style.fontWeight = '700';
+    titleEl.style.fontWeight = '800';
     titleEl.style.color = '#FFFFFF';
-    titleEl.textContent = 'Jellio TV';
+    titleEl.textContent = 'Jellio';
 
     const stepEl = document.createElement('div');
     stepEl.style.fontSize = '14px';
@@ -424,23 +471,25 @@ export class LoginScreen {
 
     switch (this.mode) {
       case LoginMode.SERVER_ENTRY:
-        stepEl.textContent = 'Welcome : Connect Server';
+        stepEl.textContent = t('connect_server', 'Welcome · Connect Server');
         break;
       case LoginMode.PROFILE_PICKER:
-        stepEl.textContent = 'Select Profile';
+        stepEl.textContent = t('select_profile', 'Select Profile');
         break;
       case LoginMode.MANUAL:
-        stepEl.textContent = 'Sign In';
+        stepEl.textContent = t('sign_in', 'Sign In');
         break;
       case LoginMode.QUICK_CONNECT:
         stepEl.textContent = 'Quick Connect';
         break;
+      case LoginMode.FORGOT_URL:
       case LoginMode.FORGOT_USERNAME:
+      case LoginMode.FORGOT_EMAIL_SENT:
       case LoginMode.FORGOT_PIN:
-        stepEl.textContent = 'Reset Password';
+        stepEl.textContent = t('reset_password', 'Reset Password');
         break;
       default:
-        stepEl.textContent = 'Sign In';
+        stepEl.textContent = t('sign_in', 'Sign In');
         break;
     }
 
@@ -451,7 +500,6 @@ export class LoginScreen {
     left.appendChild(titles);
     row.appendChild(left);
 
-    // Language Cycler Pill Button
     const langBtn = document.createElement('button');
     langBtn.className = 'jellio-btn';
     langBtn.setAttribute('data-focusable', 'true');
@@ -466,16 +514,13 @@ export class LoginScreen {
     langBtn.style.fontWeight = '600';
 
     langBtn.innerHTML = `
-      <svg viewBox="0 0 24 24" style="width: 16px; height: 16px; fill: var(--jellio-secondary, #2196F3);">
+      <svg viewBox="0 0 24 24" style="width: 16px; height: 16px; fill: var(--jellio-trending);">
         <path d="M12.87 15.07l-2.54-2.51.03-.03c1.74-1.94 2.98-4.17 3.71-6.53H17V4h-7V2H8v2H1v1.99h11.17C11.5 7.92 10.44 9.75 9 11.35 8.07 10.32 7.3 9.19 6.69 8h-2c.73 1.63 1.73 3.17 2.98 4.56l-5.09 5.02L4 19l5-5 3.11 3.11.76-2.04zM18.5 10h-2L12 22h2l1.12-3h4.75L21 22h2l-4.5-12zm-2.62 7l1.62-4.33L19.12 17h-3.24z"/>
       </svg>
       <span>${this.getCurrentLanguageCode()}</span>
     `;
 
-    langBtn.onclick = () => {
-      this.cycleLanguage();
-    };
-
+    langBtn.onclick = () => this.cycleLanguage();
     row.appendChild(langBtn);
     return row;
   }
@@ -517,7 +562,6 @@ export class LoginScreen {
     inputWrap.appendChild(input);
     form.appendChild(inputWrap);
 
-    // Tip Box
     const tip = document.createElement('div');
     tip.style.background = 'rgba(255, 255, 255, 0.04)';
     tip.style.border = '1px solid rgba(255, 255, 255, 0.08)';
@@ -527,7 +571,7 @@ export class LoginScreen {
     tip.style.alignItems = 'center';
     tip.style.gap = '10px';
     tip.innerHTML = `
-      <svg viewBox="0 0 24 24" style="width: 18px; height: 18px; fill: var(--jellio-secondary, #2196F3); flex-shrink: 0;">
+      <svg viewBox="0 0 24 24" style="width: 18px; height: 18px; fill: var(--jellio-trending); flex-shrink: 0;">
         <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-6h2v6zm0-8h-2V7h2v2z"/>
       </svg>
       <span style="font-size: 13px; color: #B3B3B3;">If no protocol is given, http:// is tried first then https://</span>
@@ -536,7 +580,7 @@ export class LoginScreen {
 
     if (this.errorMessage) {
       const err = document.createElement('div');
-      err.style.color = '#FF5252';
+      err.style.color = '#FF6B81';
       err.style.fontSize = '13px';
       err.textContent = this.errorMessage;
       form.appendChild(err);
@@ -545,10 +589,11 @@ export class LoginScreen {
     const connectBtn = document.createElement('button');
     connectBtn.className = 'jellio-btn jellio-btn-primary';
     connectBtn.setAttribute('data-focusable', 'true');
-    connectBtn.style.height = '46px';
+    connectBtn.style.height = '48px';
+    connectBtn.style.borderRadius = '999px';
     connectBtn.style.justifyContent = 'center';
     connectBtn.style.fontSize = '16px';
-    connectBtn.style.fontWeight = '600';
+    connectBtn.style.fontWeight = '700';
     connectBtn.style.marginTop = '8px';
     connectBtn.textContent = this.isLoading ? 'Connecting...' : 'Connect';
     connectBtn.disabled = this.isLoading;
@@ -570,13 +615,14 @@ export class LoginScreen {
         const resolved = await resolveServerAddress(rawUrl);
         this.serverAddress = resolved;
 
-        const [publicUsers, serverAccounts] = await Promise.all([
+        const [publicUsers, authConfig] = await Promise.all([
           getPublicUsers(resolved).catch(() => []),
-          Promise.resolve(getAccountsForServer(resolved)),
+          getJellioAuthConfig(resolved),
         ]);
 
+        this.authConfig = authConfig;
         this.publicUsers = publicUsers || [];
-        this.rememberedAccounts = serverAccounts || [];
+        this.rememberedAccounts = getAccountsForServer(resolved);
 
         if (this.rememberedAccounts.length > 0 || this.publicUsers.length > 0) {
           this.mode = LoginMode.PROFILE_PICKER;
@@ -611,8 +657,9 @@ export class LoginScreen {
 
     if (this.errorMessage) {
       const err = document.createElement('div');
-      err.style.color = '#FF5252';
+      err.style.color = '#FF6B81';
       err.style.fontSize = '13px';
+      err.style.textAlign = 'center';
       err.textContent = this.errorMessage;
       wrap.appendChild(err);
     }
@@ -627,7 +674,7 @@ export class LoginScreen {
     grid.style.overflowY = 'auto';
     grid.style.padding = '8px';
 
-    // 1. Remembered accounts
+    // 1. Remembered accounts (validated strictly via Authorization header per 1.7.0)
     this.rememberedAccounts.forEach((acc) => {
       const card = document.createElement('div');
       card.style.display = 'flex';
@@ -643,7 +690,7 @@ export class LoginScreen {
       avatarBtn.style.borderRadius = '50%';
       avatarBtn.style.padding = '0';
       avatarBtn.style.overflow = 'hidden';
-      avatarBtn.style.border = '2px solid transparent';
+      avatarBtn.style.border = '2px solid rgba(255,255,255,0.2)';
       avatarBtn.style.justifyContent = 'center';
       avatarBtn.style.background = '#222222';
 
@@ -656,16 +703,32 @@ export class LoginScreen {
       `;
 
       avatarBtn.onclick = async () => {
+        this.errorMessage = '';
         if (acc.accessToken) {
-          const success = await switchToAccount(acc, this.options.onLoginSuccess);
-          if (success) return;
+          this.mode = LoginMode.CHECKING;
+          this.renderCurrentMode();
+          const result = await switchToAccount(acc, this.options.onLoginSuccess);
+          if (result.ok) return;
+
+          if (result.reason === 'unreachable') {
+            this.errorMessage = `Could not reach ${this.serverAddress}. Check your network and try again.`;
+            this.mode = LoginMode.PROFILE_PICKER;
+            this.renderCurrentMode();
+            return;
+          }
+          if (result.reason === 'unreadable') {
+            this.errorMessage = 'Server returned an unreadable response. Try again in a moment.';
+            this.mode = LoginMode.PROFILE_PICKER;
+            this.renderCurrentMode();
+            return;
+          }
+          this.errorMessage = 'Saved session expired. Please enter your password.';
         }
         this.manualPrefillUsername = acc.userName || '';
         this.mode = LoginMode.MANUAL;
         this.renderCurrentMode();
       };
 
-      // Forget/Remove account button
       const forgetBtn = document.createElement('button');
       forgetBtn.className = 'jellio-btn';
       forgetBtn.setAttribute('data-focusable', 'true');
@@ -675,7 +738,7 @@ export class LoginScreen {
       forgetBtn.style.width = '28px';
       forgetBtn.style.height = '28px';
       forgetBtn.style.borderRadius = '50%';
-      forgetBtn.style.background = 'rgba(0, 0, 0, 0.8)';
+      forgetBtn.style.background = 'rgba(0, 0, 0, 0.85)';
       forgetBtn.style.padding = '0';
       forgetBtn.style.justifyContent = 'center';
       forgetBtn.style.border = '1px solid rgba(255, 255, 255, 0.2)';
@@ -709,7 +772,7 @@ export class LoginScreen {
       grid.appendChild(card);
     });
 
-    // 2. Public users without saved accounts
+    // 2. Public users without saved accounts (supports passwordless direct login!)
     const rememberedIds = new Set(this.rememberedAccounts.map((a) => a.userId));
     this.publicUsers.forEach((user) => {
       if (rememberedIds.has(user.Id)) return;
@@ -739,7 +802,26 @@ export class LoginScreen {
         </div>
       `;
 
-      avatarBtn.onclick = () => {
+      avatarBtn.onclick = async () => {
+        if (user.HasPassword === false) {
+          this.mode = LoginMode.CHECKING;
+          this.renderCurrentMode();
+          try {
+            const auth = await authenticateByName(this.serverAddress, user.Name, '');
+            const sess = {
+              serverAddress: this.serverAddress,
+              userId: auth.User ? auth.User.Id : user.Id,
+              userName: auth.User ? auth.User.Name : user.Name,
+              accessToken: auth.AccessToken,
+              deviceId: getOrCreateDeviceId(),
+            };
+            setSession(sess);
+            if (typeof this.options.onLoginSuccess === 'function') {
+              this.options.onLoginSuccess(sess);
+            }
+            return;
+          } catch (_) {}
+        }
         this.manualPrefillUsername = user.Name || '';
         this.mode = LoginMode.MANUAL;
         this.renderCurrentMode();
@@ -763,7 +845,6 @@ export class LoginScreen {
 
     wrap.appendChild(grid);
 
-    // Action buttons row below
     const actionsRow = document.createElement('div');
     actionsRow.style.display = 'flex';
     actionsRow.style.gap = '12px';
@@ -774,6 +855,7 @@ export class LoginScreen {
     qcBtn.setAttribute('data-focusable', 'true');
     qcBtn.textContent = 'Quick Connect';
     qcBtn.onclick = () => {
+      this.errorMessage = '';
       this.mode = LoginMode.QUICK_CONNECT;
       this.renderCurrentMode();
     };
@@ -783,6 +865,7 @@ export class LoginScreen {
     manualBtn.setAttribute('data-focusable', 'true');
     manualBtn.textContent = 'Sign in manually';
     manualBtn.onclick = () => {
+      this.errorMessage = '';
       this.manualPrefillUsername = '';
       this.mode = LoginMode.MANUAL;
       this.renderCurrentMode();
@@ -793,6 +876,7 @@ export class LoginScreen {
     changeServerBtn.setAttribute('data-focusable', 'true');
     changeServerBtn.textContent = 'Change Server';
     changeServerBtn.onclick = () => {
+      this.errorMessage = '';
       this.mode = LoginMode.SERVER_ENTRY;
       this.renderCurrentMode();
     };
@@ -803,6 +887,22 @@ export class LoginScreen {
     wrap.appendChild(actionsRow);
 
     return wrap;
+  }
+
+  async openForgotPasswordFlow() {
+    this.errorMessage = '';
+    this.statusMessage = '';
+    try {
+      this.authConfig = await getJellioAuthConfig(this.serverAddress);
+    } catch (_) {}
+
+    const flow = forgotPasswordFlowFor(this.authConfig);
+    if (flow.mode === ForgotPasswordMode.QR_URL) {
+      this.mode = LoginMode.FORGOT_URL;
+    } else {
+      this.mode = LoginMode.FORGOT_USERNAME;
+    }
+    this.renderCurrentMode();
   }
 
   buildManualLoginForm() {
@@ -867,7 +967,7 @@ export class LoginScreen {
 
     if (this.errorMessage) {
       const err = document.createElement('div');
-      err.style.color = '#FF5252';
+      err.style.color = '#FF6B81';
       err.style.fontSize = '13px';
       err.textContent = this.errorMessage;
       form.appendChild(err);
@@ -876,10 +976,11 @@ export class LoginScreen {
     const signInBtn = document.createElement('button');
     signInBtn.className = 'jellio-btn jellio-btn-primary';
     signInBtn.setAttribute('data-focusable', 'true');
-    signInBtn.style.height = '46px';
+    signInBtn.style.height = '48px';
+    signInBtn.style.borderRadius = '999px';
     signInBtn.style.justifyContent = 'center';
     signInBtn.style.fontSize = '16px';
-    signInBtn.style.fontWeight = '600';
+    signInBtn.style.fontWeight = '700';
     signInBtn.style.marginTop = '6px';
     signInBtn.textContent = this.isLoading ? 'Signing In...' : 'Sign In';
     signInBtn.disabled = this.isLoading;
@@ -943,8 +1044,8 @@ export class LoginScreen {
     forgotBtn.style.fontSize = '13px';
     forgotBtn.textContent = 'Forgot Password?';
     forgotBtn.onclick = () => {
-      this.mode = LoginMode.FORGOT_USERNAME;
-      this.renderCurrentMode();
+      this.manualPrefillUsername = userInput.value.trim() || this.manualPrefillUsername;
+      this.openForgotPasswordFlow();
     };
 
     extraRow.appendChild(qcBtn);
@@ -957,6 +1058,7 @@ export class LoginScreen {
     backBtn.style.justifyContent = 'center';
     backBtn.textContent = 'Back';
     backBtn.onclick = () => {
+      this.errorMessage = '';
       if (this.rememberedAccounts.length > 0 || this.publicUsers.length > 0) {
         this.mode = LoginMode.PROFILE_PICKER;
       } else {
@@ -995,9 +1097,9 @@ export class LoginScreen {
     codeBox.style.fontSize = '44px';
     codeBox.style.fontWeight = '800';
     codeBox.style.letterSpacing = '8px';
-    codeBox.style.color = 'var(--jellio-secondary, #2196F3)';
-    codeBox.style.background = 'rgba(255, 255, 255, 0.05)';
-    codeBox.style.border = '1px solid rgba(33, 150, 243, 0.4)';
+    codeBox.style.color = '#FFFFFF';
+    codeBox.style.background = 'rgba(255, 255, 255, 0.06)';
+    codeBox.style.border = '1.5px solid rgba(255, 255, 255, 0.24)';
     codeBox.style.borderRadius = '16px';
     codeBox.style.padding = '16px 28px';
     codeBox.style.textAlign = 'center';
@@ -1009,16 +1111,14 @@ export class LoginScreen {
     waitingRow.style.alignItems = 'center';
     waitingRow.style.gap = '8px';
     waitingRow.innerHTML = `
-      <svg viewBox="0 0 24 24" style="width: 16px; height: 16px; fill: var(--jellio-secondary, #2196F3); animation: jellio-spin 1.5s linear infinite;">
-        <path d="M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46C19.54 15.03 20 13.57 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74C4.46 8.97 4 10.43 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z"/>
-      </svg>
+      <div class="jellio-spinner" style="width: 18px; height: 18px; border-width: 2px;"></div>
       <span style="font-size: 13px; color: #B3B3B3;">Waiting for authorization...</span>
     `;
     wrap.appendChild(waitingRow);
 
     if (this.errorMessage) {
       const err = document.createElement('div');
-      err.style.color = '#FF5252';
+      err.style.color = '#FF6B81';
       err.style.fontSize = '13px';
       err.textContent = this.errorMessage;
       wrap.appendChild(err);
@@ -1039,9 +1139,7 @@ export class LoginScreen {
     };
     wrap.appendChild(cancelBtn);
 
-    // Start Quick Connect request if not running
     this.startQuickConnectFlow(codeBox);
-
     return wrap;
   }
 
@@ -1052,9 +1150,7 @@ export class LoginScreen {
       if (qc && qc.Code && qc.Secret) {
         this.quickConnectCode = qc.Code;
         this.quickConnectSecret = qc.Secret;
-        if (codeBox) {
-          codeBox.textContent = qc.Code;
-        }
+        if (codeBox) codeBox.textContent = qc.Code;
 
         this.quickConnectTimer = setInterval(async () => {
           try {
@@ -1088,7 +1184,70 @@ export class LoginScreen {
     }
   }
 
+  buildForgotUrlView() {
+    const flow = forgotPasswordFlowFor(this.authConfig);
+    const resetUrl = flow.url || '';
+    const wrap = document.createElement('div');
+    wrap.style.cssText = 'display: flex; flex-direction: column; align-items: center; text-align: center; gap: 16px;';
+
+    let qrHtml = '';
+    try {
+      qrHtml = `<div class="jellio-qr-frame">${renderQrSvg(resetUrl, 210)}</div>`;
+    } catch (_) {
+      qrHtml = '';
+    }
+
+    wrap.innerHTML = `
+      <div style="font-size: 21px; font-weight: 800; color: #FFFFFF;">${t('reset_password', 'Reset Password')}</div>
+      <div style="font-size: 14px; color: #B3B3B3; line-height: 1.45;">
+        Scan the QR code with your phone or open the link below to reset your password:
+      </div>
+      ${qrHtml}
+      <div style="font-size: 13px; color: #FFFFFF; background: rgba(255,255,255,0.06); padding: 8px 14px; border-radius: 10px; word-break: break-all; max-width: 100%;">
+        ${resetUrl}
+      </div>
+    `;
+
+    const doneBtn = document.createElement('button');
+    doneBtn.className = 'jellio-btn jellio-btn-primary';
+    doneBtn.setAttribute('data-focusable', 'true');
+    doneBtn.style.cssText = 'width: 100%; height: 46px; border-radius: 999px; justify-content: center;';
+    doneBtn.textContent = 'Back to Sign In';
+    doneBtn.onclick = () => {
+      this.mode = LoginMode.MANUAL;
+      this.renderCurrentMode();
+    };
+    wrap.appendChild(doneBtn);
+    return wrap;
+  }
+
+  buildForgotEmailSentView() {
+    const wrap = document.createElement('div');
+    wrap.style.cssText = 'display: flex; flex-direction: column; gap: 16px; text-align: center; align-items: center;';
+    wrap.innerHTML = `
+      <div style="width: 54px; height: 54px; border-radius: 50%; background: rgba(76, 175, 80, 0.16); color: #4CAF50; display: flex; align-items: center; justify-content: center; font-size: 26px; font-weight: 800;">✓</div>
+      <div style="font-size: 20px; font-weight: 800; color: #FFFFFF;">Check Your Email</div>
+      <div style="font-size: 14px; color: #B3B3B3; line-height: 1.5;">
+        If an account matches that username, a password reset link has been sent to the email address on file.
+      </div>
+    `;
+    const backBtn = document.createElement('button');
+    backBtn.className = 'jellio-btn jellio-btn-primary';
+    backBtn.setAttribute('data-focusable', 'true');
+    backBtn.style.cssText = 'width: 100%; height: 46px; border-radius: 999px; justify-content: center; margin-top: 6px;';
+    backBtn.textContent = 'Back to Sign In';
+    backBtn.onclick = () => {
+      this.mode = LoginMode.MANUAL;
+      this.renderCurrentMode();
+    };
+    wrap.appendChild(backBtn);
+    return wrap;
+  }
+
   buildForgotUsernameForm() {
+    const flow = forgotPasswordFlowFor(this.authConfig);
+    const isEmailMode = flow.mode === ForgotPasswordMode.EMAIL;
+
     const form = document.createElement('div');
     form.style.display = 'flex';
     form.style.flexDirection = 'column';
@@ -1104,7 +1263,9 @@ export class LoginScreen {
     const desc = document.createElement('div');
     desc.style.fontSize = '14px';
     desc.style.color = '#B3B3B3';
-    desc.textContent = 'Enter your username to request a reset code:';
+    desc.textContent = isEmailMode
+      ? 'Enter your username and we will email a password reset link if an account exists:'
+      : 'Enter your username to request a reset code:';
     form.appendChild(desc);
 
     const userInput = document.createElement('input');
@@ -1128,7 +1289,7 @@ export class LoginScreen {
 
     if (this.errorMessage) {
       const err = document.createElement('div');
-      err.style.color = '#FF5252';
+      err.style.color = '#FF6B81';
       err.style.fontSize = '13px';
       err.textContent = this.errorMessage;
       form.appendChild(err);
@@ -1137,8 +1298,8 @@ export class LoginScreen {
     const sendBtn = document.createElement('button');
     sendBtn.className = 'jellio-btn jellio-btn-primary';
     sendBtn.setAttribute('data-focusable', 'true');
-    sendBtn.style.justifyContent = 'center';
-    sendBtn.textContent = 'Send Reset Code';
+    sendBtn.style.cssText = 'height: 46px; border-radius: 999px; justify-content: center;';
+    sendBtn.textContent = isEmailMode ? 'Send Reset Email' : 'Send Reset Code';
     sendBtn.onclick = async () => {
       const user = userInput.value.trim();
       if (!user) {
@@ -1147,12 +1308,22 @@ export class LoginScreen {
         return;
       }
       this.isLoading = true;
+      this.errorMessage = '';
       try {
         await requestPasswordReset(this.serverAddress, user);
-        this.statusMessage = 'Reset code generated. Check your server admin or console.';
-        this.mode = LoginMode.FORGOT_PIN;
+        if (isEmailMode) {
+          this.mode = LoginMode.FORGOT_EMAIL_SENT;
+        } else {
+          this.statusMessage = 'Reset code generated. Check your server admin or console.';
+          this.mode = LoginMode.FORGOT_PIN;
+        }
       } catch (err) {
-        this.errorMessage = (err && err.message) || 'Password reset request failed.';
+        if (isEmailMode && err && err.status === 404) {
+          // Neutral enumeration-safe response in email mode
+          this.mode = LoginMode.FORGOT_EMAIL_SENT;
+        } else {
+          this.errorMessage = (err && err.message) || 'Password reset request failed.';
+        }
       } finally {
         this.isLoading = false;
         this.renderCurrentMode();
@@ -1199,7 +1370,7 @@ export class LoginScreen {
 
     if (this.errorMessage) {
       const err = document.createElement('div');
-      err.style.color = '#FF5252';
+      err.style.color = '#FF6B81';
       err.style.fontSize = '13px';
       err.textContent = this.errorMessage;
       form.appendChild(err);
@@ -1208,7 +1379,7 @@ export class LoginScreen {
     const redeemBtn = document.createElement('button');
     redeemBtn.className = 'jellio-btn jellio-btn-primary';
     redeemBtn.setAttribute('data-focusable', 'true');
-    redeemBtn.style.justifyContent = 'center';
+    redeemBtn.style.cssText = 'height: 46px; border-radius: 999px; justify-content: center;';
     redeemBtn.textContent = 'Redeem PIN';
     redeemBtn.onclick = async () => {
       const pin = pinInput.value.trim();

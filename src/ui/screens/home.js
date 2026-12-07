@@ -1,9 +1,7 @@
-// Home screen matching Jellio-TV HomeScreen.kt & HomeViewModel.kt.
-// Top 48%: ShowcaseHost (backdrop, ClearLogo/title, metadata row, 3-line overview of focused card).
-// Top-Right: TopBar (QuickHub pill + HomeClock).
-// Bottom 52%: Vertically scrolling rows (Continue Watching, Next Up, Watchlist, Studio Hubs,
-// Coming Soon, Community Watching, Trending, Popular, Top Rated, Seasonal, and Genre rows)
-// plus inline Home Edit Mode for reordering and hiding rows.
+// Home screen matching Jellio-TV HomeScreen.kt & HomeViewModel.kt (up to v1.7.0).
+// Streams Continue Watching & Next Up immediately onto screen with skeleton shimmer while catalog/genre rows finish,
+// auto-refreshes watch rows every 60s and on return, enriches Watchlist with AddedBy friend avatars,
+// includes Custom & Selected Genres from profile recommendations, and preserves scroll/focus state across Detail/Player visits.
 import {
   getResumeItems,
   getNextUp,
@@ -11,13 +9,14 @@ import {
   getWatchlistItems,
   getRecentlyCompleted,
   getTopPicksRecommendations,
-  getHeroCandidates,
   getSeasonalItems,
   getCalendarEntries,
   getCommunityWatching,
   getLibraryItems,
   discoverGenres,
   getGenreItems,
+  getProfileSettings,
+  saveProfileRecommendations,
   prefetchStreams,
   toggleFavorite,
   setPlayed,
@@ -28,9 +27,10 @@ import {
   getUserImageUrl,
   getServiceLogoUrl,
 } from '../../data/api.js';
+import { friendsRepository } from '../../data/friends.js';
 import { buildRecommendationRows } from '../../runtime/recommendations.js';
 import { getSession } from '../../data/session.js';
-import { HomeRowPreferences } from '../../data/prefs.js';
+import { HomeRowPreferences, CommunityPrefs, RecommendationPrefs } from '../../data/prefs.js';
 import { ShowcaseHost } from '../components/showcase.js';
 import {
   CardAspectRatio,
@@ -39,9 +39,11 @@ import {
   renderStudioHubRow,
   renderComingSoonRow,
 } from '../components/posterCard.js';
-import { TopBar } from '../nav/topBar.js';
+import { openCardDialog, openFriendWatchlistModal } from '../components/cardDialog.js';
+import { renderErrorState, renderHomeSkeleton } from '../components/errorState.js';
+import { StreamPickerOverlay } from '../overlays/streamPicker.js';
 import { focusFirstIn, focusElement } from '../../input/spatialNav.js';
-import { showAnnouncementToast } from '../overlays/toasts.js';
+import { showAnnouncementToast, showToast } from '../overlays/toasts.js';
 
 export const STREAMING_SERVICES = [
   'Netflix',
@@ -72,19 +74,45 @@ export const DEFAULT_HOME_ROW_SPECS = [
 
 export const DEFAULT_ROW_KEYS = DEFAULT_HOME_ROW_SPECS.map((r) => r.id);
 
+// Persists Home scroll & focused item across Detail / Player pushes within the same session (v1.0.0)
+let savedHomeViewState = null;
+
+export function clearSavedHomeViewState() {
+  savedHomeViewState = null;
+}
+
 export class HomeScreen {
   constructor(options = {}) {
     this.options = options;
     this.container = null;
     this.showcase = null;
-    this.topBar = null;
     this.rowsData = new Map();
     this.dynamicGenreSpecs = [];
     this.dynamicRecSpecs = [];
     this.seriesNextUpCache = new Map();
     this.isEditMode = Boolean(options.editMode);
+    this.isLoadingCatalog = false;
     this.watchlistPollTimer = null;
+    this.watchRowsTimer = null;
     this.isDestroyed = false;
+    this.lastFocusedItemId = null;
+    this.lastFocusedRowKey = null;
+  }
+
+  saveViewState() {
+    if (!this.container) return;
+    const viewport = this.container.querySelector('#home-rows-viewport');
+    const session = getSession();
+    savedHomeViewState = {
+      userId: session ? session.userId : null,
+      scrollTop: viewport ? viewport.scrollTop : 0,
+      focusedItemId: this.lastFocusedItemId,
+      focusedRowKey: this.lastFocusedRowKey,
+      rowsData: new Map(this.rowsData),
+      dynamicGenreSpecs: this.dynamicGenreSpecs.slice(),
+      dynamicRecSpecs: this.dynamicRecSpecs.slice(),
+      savedAtMs: Date.now(),
+    };
   }
 
   async render(container) {
@@ -93,7 +121,6 @@ export class HomeScreen {
     this.container.innerHTML = `
       <div class="jellio-screen jellio-home-screen" data-focus-group="home-screen">
         <div id="home-showcase-mount" class="jellio-home-showcase-mount"></div>
-        <div id="home-topbar-mount"></div>
         <div class="jellio-home-rows-viewport" id="home-rows-viewport">
           <div id="home-edit-banner" style="display: none; align-items: center; justify-content: space-between; margin: 0 52px 18px; padding: 14px 22px; background: rgba(26, 26, 26, 0.92); border: 1px solid rgba(255, 255, 255, 0.16); border-radius: 14px;">
             <div>
@@ -105,30 +132,76 @@ export class HomeScreen {
               <button class="jellio-btn jellio-btn-primary" data-focusable="true" id="home-edit-done-btn">Done</button>
             </div>
           </div>
-          <div id="home-rows-container" class="jellio-home-rows-list">
-            <div id="home-loading-state" style="padding: 36px 52px; color: #B3B3B3; font-size: 16px;">Loading your home rows...</div>
-          </div>
+          <div id="home-rows-container" class="jellio-home-rows-list"></div>
         </div>
       </div>
     `;
 
-    // Mount ShowcaseHost in top 48%
     const showcaseMount = this.container.querySelector('#home-showcase-mount');
     this.showcase = new ShowcaseHost();
     this.showcase.mount(showcaseMount);
 
-    // Mount TopBar (QuickHub pill + HomeClock) in top-right
-    const topBarMount = this.container.querySelector('#home-topbar-mount');
-    this.topBar = new TopBar({
-      onOpenQuickHub: () => {
-        if (this.options.onOpenQuickHub) this.options.onOpenQuickHub();
-      },
-    });
-    topBarMount.appendChild(this.topBar.render());
-
     this.bindEditBannerEvents();
-    await this.loadAllData();
-    this.startWatchlistPolling();
+
+    const session = getSession();
+    const canRestore =
+      !this.isEditMode &&
+      savedHomeViewState &&
+      savedHomeViewState.userId === (session ? session.userId : null) &&
+      savedHomeViewState.rowsData &&
+      savedHomeViewState.rowsData.size > 0 &&
+      Date.now() - savedHomeViewState.savedAtMs < 10 * 60 * 1000;
+
+    if (canRestore) {
+      this.rowsData = new Map(savedHomeViewState.rowsData);
+      this.dynamicGenreSpecs = savedHomeViewState.dynamicGenreSpecs.slice();
+      this.dynamicRecSpecs = savedHomeViewState.dynamicRecSpecs.slice();
+      this.lastFocusedItemId = savedHomeViewState.focusedItemId;
+      this.lastFocusedRowKey = savedHomeViewState.focusedRowKey;
+
+      const heroItem = this.pickHeroFallback();
+      if (heroItem && this.showcase) {
+        this.showcase.setFallbackItem(heroItem);
+        this.showcase.setHighlightedItem(heroItem);
+      }
+
+      this.renderRows(false);
+
+      const viewport = this.container.querySelector('#home-rows-viewport');
+      if (viewport) viewport.scrollTop = savedHomeViewState.scrollTop || 0;
+
+      const restoredEl = this.findRestorableFocusElement();
+      if (restoredEl) {
+        focusElement(restoredEl, { smoothScroll: false });
+      } else {
+        const rowsContainer = this.container.querySelector('#home-rows-container');
+        if (rowsContainer) focusFirstIn(rowsContainer);
+      }
+
+      // Refresh Continue Watching & Next Up immediately in background on return (v1.2.7)
+      this.refreshWatchRows();
+    } else {
+      const rowsContainer = this.container.querySelector('#home-rows-container');
+      if (rowsContainer) rowsContainer.appendChild(renderHomeSkeleton());
+      await this.loadAllData();
+    }
+
+    this.startWatchPolling();
+  }
+
+  findRestorableFocusElement() {
+    if (!this.container) return null;
+    if (this.lastFocusedRowKey && this.lastFocusedItemId) {
+      const scoped = this.container.querySelector(
+        `[data-row-key="${this.lastFocusedRowKey}"] [data-item-id="${this.lastFocusedItemId}"]`
+      );
+      if (scoped) return scoped;
+    }
+    if (this.lastFocusedItemId) {
+      const anyMatch = this.container.querySelector(`[data-item-id="${this.lastFocusedItemId}"]`);
+      if (anyMatch) return anyMatch;
+    }
+    return null;
   }
 
   bindEditBannerEvents() {
@@ -138,12 +211,8 @@ export class HomeScreen {
 
     if (resetBtn) {
       resetBtn.onclick = () => {
-        if (typeof HomeRowPreferences.reset === 'function') {
-          HomeRowPreferences.reset();
-        } else {
-          HomeRowPreferences.setRowOrder([]);
-          HomeRowPreferences.setHiddenRows([]);
-        }
+        HomeRowPreferences.setRowOrder([]);
+        HomeRowPreferences.setHiddenRows([]);
         this.renderRows();
         showAnnouncementToast('Home rows reset to default');
       };
@@ -163,7 +232,10 @@ export class HomeScreen {
   }
 
   getAllSpecs() {
-    return [...DEFAULT_HOME_ROW_SPECS, ...this.dynamicRecSpecs, ...this.dynamicGenreSpecs];
+    const base = CommunityPrefs.getEnabled()
+      ? DEFAULT_HOME_ROW_SPECS
+      : DEFAULT_HOME_ROW_SPECS.filter((r) => r.id !== 'community');
+    return [...base, ...this.dynamicRecSpecs, ...this.dynamicGenreSpecs];
   }
 
   getOrderedRowSpecs() {
@@ -190,30 +262,68 @@ export class HomeScreen {
     return ordered.filter((r) => !hiddenSet.has(r.id));
   }
 
+  pickHeroFallback() {
+    const order = ['continue_watching', 'next_up', 'top_picks', 'watchlist', 'trending_movies', 'trending_series', 'top_rated'];
+    for (const key of order) {
+      const arr = this.rowsData.get(key);
+      if (Array.isArray(arr) && arr.length > 0) return arr[0];
+    }
+    return null;
+  }
+
   async loadAllData() {
     const session = getSession();
     const userId = session ? session.userId : '';
+    this.isLoadingCatalog = true;
 
     try {
+      // Phase 1 (v1.2.5): Stream Continue Watching & Next Up onto screen immediately!
+      const [resume, nextUp] = await Promise.all([
+        getResumeItems(20),
+        getNextUp(20),
+      ]);
+
+      if (this.isDestroyed) return;
+
+      this.rowsData.set('continue_watching', resume || []);
+      this.rowsData.set('next_up', nextUp || []);
+      this.warmPrimaryRows(resume || [], nextUp || []);
+
+      const earlyHero = (resume && resume[0]) || (nextUp && nextUp[0]) || null;
+      if (earlyHero && this.showcase) {
+        this.showcase.setFallbackItem(earlyHero);
+        this.showcase.setHighlightedItem(earlyHero);
+      }
+
+      if ((resume && resume.length > 0) || (nextUp && nextUp.length > 0)) {
+        this.renderRows(false);
+        const rowsContainer = this.container?.querySelector('#home-rows-container');
+        if (rowsContainer) {
+          rowsContainer.appendChild(renderHomeSkeleton());
+          focusFirstIn(rowsContainer);
+        }
+      }
+
+      // Phase 2: Load remaining catalog, recommendations, watchlist, and genres in parallel
+      const excludedUsers = CommunityPrefs.getExcludedUserIds();
       const [
-        resume,
-        nextUp,
-        watchlist,
+        watchlistRaw,
+        addedByMap,
         calendar,
         community,
         trendingMoviesRes,
         trendingSeriesRes,
         topRatedRes,
         seasonal,
-        genres,
+        discoveredGenres,
+        profileSettings,
         recentlyCompleted,
         backendTopPicks,
       ] = await Promise.all([
-        getResumeItems(20).catch(() => []),
-        getNextUp(20).catch(() => []),
         getWatchlistItems(40).catch(() => []),
+        friendsRepository.refreshAddedBy().catch(() => ({})),
         getCalendarEntries().catch(() => []),
-        getCommunityWatching().catch(() => []),
+        CommunityPrefs.getEnabled() ? getCommunityWatching(excludedUsers).catch(() => []) : Promise.resolve([]),
         getLibraryItems(userId, {
           includeItemTypes: 'Movie',
           sortBy: 'DateCreated,CommunityRating',
@@ -234,15 +344,26 @@ export class HomeScreen {
         }).catch(() => ({ Items: [] })),
         getSeasonalItems(20).catch(() => []),
         discoverGenres(userId, null, 'Movie,Series', 4).catch(() => []),
+        getProfileSettings().catch(() => null),
         getRecentlyCompleted(30).catch(() => []),
         getTopPicksRecommendations(20).catch(() => []),
       ]);
 
       if (this.isDestroyed) return;
 
-      this.rowsData.set('continue_watching', resume || []);
-      this.rowsData.set('next_up', nextUp || []);
-      this.rowsData.set('watchlist', watchlist || []);
+      // Sync custom & selected genres from server profile if present
+      if (profileSettings) {
+        if (Array.isArray(profileSettings.SelectedGenres)) {
+          RecommendationPrefs.setSelectedGenres(profileSettings.SelectedGenres);
+        }
+        if (Array.isArray(profileSettings.CustomGenres)) {
+          RecommendationPrefs.setCustomGenres(profileSettings.CustomGenres);
+        }
+      }
+
+      const watchlist = friendsRepository.withAddedBy(watchlistRaw || []);
+
+      this.rowsData.set('watchlist', watchlist);
       this.rowsData.set('studio_hubs', STREAMING_SERVICES);
       this.rowsData.set('coming_soon', calendar || []);
       this.rowsData.set('community', community || []);
@@ -251,10 +372,6 @@ export class HomeScreen {
       this.rowsData.set('top_rated', (topRatedRes && topRatedRes.Items) || []);
       this.rowsData.set('seasonal', seasonal || []);
 
-      // Stream Warmup: Warm both continueWatching and top 4 upNext episodes
-      this.warmPrimaryRows(resume || [], nextUp || []);
-
-      // Build recommendations: Compute "Top Picks for You" FIRST before "Because you watched" rows consume items
       const candidatePool = [
         ...(trendingMoviesRes?.Items || []),
         ...(trendingSeriesRes?.Items || []),
@@ -288,21 +405,35 @@ export class HomeScreen {
         this.rowsData.set(recRow.id, recRow.items || []);
       }
 
-      // Load top 4 genre rows
+      // Combine user-selected genres, custom genres, and discovered genres
+      const customGenres = RecommendationPrefs.getCustomGenres();
+      const selectedGenres = RecommendationPrefs.getSelectedGenres();
+      const combinedGenres = [];
+      const seenGenre = new Set();
+      for (const g of [...customGenres, ...selectedGenres, ...(discoveredGenres || [])]) {
+        const clean = String(g || '').trim();
+        if (clean && !seenGenre.has(clean.toLowerCase())) {
+          seenGenre.add(clean.toLowerCase());
+          combinedGenres.push({ name: clean, isCustom: customGenres.includes(clean) });
+        }
+      }
+
       this.dynamicGenreSpecs = [];
-      if (Array.isArray(genres) && genres.length > 0) {
+      if (combinedGenres.length > 0) {
         const genreResults = await Promise.all(
-          genres.slice(0, 4).map(async (genre) => {
-            const items = await getGenreItems(userId, null, null, genre, 20).catch(() => []);
-            return { genre, items: items || [] };
+          combinedGenres.slice(0, 8).map(async ({ name, isCustom }) => {
+            const items = await getGenreItems(userId, null, null, name, 20).catch(() => []);
+            return { genre: name, isCustom, items: items || [] };
           })
         );
-        for (const { genre, items } of genreResults) {
+        for (const { genre, isCustom, items } of genreResults) {
           if (items.length > 0) {
             const id = `genre_${genre.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`;
             this.dynamicGenreSpecs.push({
               id,
               title: genre,
+              isCustomGenre: isCustom,
+              genreName: genre,
               aspectRatio: CardAspectRatio.PORTRAIT,
             });
             this.rowsData.set(id, items);
@@ -310,76 +441,133 @@ export class HomeScreen {
         }
       }
 
-      // Set initial fallback item for ShowcaseHost
-      const firstHeroItem =
-        (resume && resume[0]) ||
-        (nextUp && nextUp[0]) ||
-        (watchlist && watchlist[0]) ||
-        (trendingMoviesRes?.Items && trendingMoviesRes.Items[0]) ||
-        (trendingSeriesRes?.Items && trendingSeriesRes.Items[0]) ||
-        (topRatedRes?.Items && topRatedRes.Items[0]) ||
-        null;
+      this.isLoadingCatalog = false;
 
-      if (firstHeroItem && this.showcase) {
-        this.showcase.setFallbackItem(firstHeroItem);
-        this.showcase.setHighlightedItem(firstHeroItem);
+      const heroItem = this.pickHeroFallback();
+      if (heroItem && this.showcase && !this.showcase.highlightedItem) {
+        this.showcase.setFallbackItem(heroItem);
+        this.showcase.setHighlightedItem(heroItem);
       }
 
-      this.renderRows();
+      const hadFocus = Boolean(document.activeElement && this.container?.contains(document.activeElement));
+      this.renderRows(hadFocus);
 
-      // Focus the first card in the first row
-      const rowsContainer = this.container?.querySelector('#home-rows-container');
-      if (rowsContainer) {
-        focusFirstIn(rowsContainer);
+      if (!hadFocus) {
+        const rowsContainer = this.container?.querySelector('#home-rows-container');
+        if (rowsContainer) focusFirstIn(rowsContainer);
       }
     } catch (err) {
-      console.warn('HomeScreen: failed loading data', err);
+      this.isLoadingCatalog = false;
+      if (this.isDestroyed || !this.container) return;
+      const rowsContainer = this.container.querySelector('#home-rows-container');
+      if (rowsContainer) {
+        rowsContainer.innerHTML = '';
+        const errEl = renderErrorState({
+          title: 'Could not load your Home screen',
+          detail: (err && err.message) || 'Check your connection to the server and try again.',
+          onRetry: () => {
+            rowsContainer.innerHTML = '';
+            rowsContainer.appendChild(renderHomeSkeleton());
+            this.loadAllData();
+          },
+        });
+        rowsContainer.appendChild(errEl);
+        focusFirstIn(errEl);
+      }
     }
   }
 
-  startWatchlistPolling() {
-    this.stopWatchlistPolling();
+  async refreshWatchRows() {
+    if (this.isDestroyed || !this.container) return;
+    try {
+      const [resume, nextUp, watchlistRaw] = await Promise.all([
+        getResumeItems(20).catch(() => null),
+        getNextUp(20).catch(() => null),
+        getWatchlistItems(40).catch(() => null),
+      ]);
+      if (this.isDestroyed) return;
+
+      let changed = false;
+      const idsOf = (arr) => (arr || []).map((i) => `${i.Id}:${i.UserData?.PlaybackPositionTicks || 0}`).join(',');
+
+      if (resume && idsOf(resume) !== idsOf(this.rowsData.get('continue_watching'))) {
+        this.rowsData.set('continue_watching', resume);
+        changed = true;
+      }
+      if (nextUp && idsOf(nextUp) !== idsOf(this.rowsData.get('next_up'))) {
+        this.rowsData.set('next_up', nextUp);
+        changed = true;
+      }
+      if (watchlistRaw) {
+        const enriched = friendsRepository.withAddedBy(watchlistRaw);
+        if (idsOf(enriched) !== idsOf(this.rowsData.get('watchlist'))) {
+          this.rowsData.set('watchlist', enriched);
+          changed = true;
+        }
+      }
+
+      if (changed && !this.isEditMode) {
+        this.renderRows(true);
+      }
+    } catch (_) {}
+  }
+
+  startWatchPolling() {
+    this.stopWatchPolling();
+    // Auto-refresh Watchlist every 20s and Continue Watching + Next Up every 60s (v1.2.7)
     this.watchlistPollTimer = setInterval(async () => {
       if (this.isDestroyed || !this.container) return;
       try {
+        await friendsRepository.refreshAddedBy().catch(() => {});
         const freshWatchlist = await getWatchlistItems(40);
         if (this.isDestroyed) return;
+        const enriched = friendsRepository.withAddedBy(freshWatchlist || []);
         const prev = this.rowsData.get('watchlist') || [];
         const prevIds = prev.map((i) => i.Id).join(',');
-        const nextIds = (freshWatchlist || []).map((i) => i.Id).join(',');
+        const nextIds = enriched.map((i) => i.Id).join(',');
         if (prevIds !== nextIds) {
-          this.rowsData.set('watchlist', freshWatchlist || []);
+          this.rowsData.set('watchlist', enriched);
           this.renderRows(true);
         }
       } catch (_) {}
     }, 20000);
+
+    this.watchRowsTimer = setInterval(() => {
+      this.refreshWatchRows();
+    }, 60000);
   }
 
-  stopWatchlistPolling() {
+  stopWatchPolling() {
     if (this.watchlistPollTimer) {
       clearInterval(this.watchlistPollTimer);
       this.watchlistPollTimer = null;
+    }
+    if (this.watchRowsTimer) {
+      clearInterval(this.watchRowsTimer);
+      this.watchRowsTimer = null;
     }
   }
 
   warmPrimaryRows(continueWatching = [], upNext = []) {
     for (const item of continueWatching) {
-      if (item && item.Id) {
-        prefetchStreams(item.Id);
-      }
+      if (item && item.Id) prefetchStreams(item.Id);
     }
     for (const item of upNext.slice(0, 4)) {
-      if (item && item.Id) {
-        prefetchStreams(item.Id);
-      }
+      if (item && item.Id) prefetchStreams(item.Id);
     }
   }
 
   async handleCardFocus(item, cardEl) {
+    if (item && item.Id) {
+      this.lastFocusedItemId = item.Id;
+      const rowEl = cardEl?.closest('[data-row-key]');
+      this.lastFocusedRowKey = rowEl ? rowEl.getAttribute('data-row-key') : null;
+    }
+
     if (this.showcase && item) {
       this.showcase.setHighlightedItem(item);
     }
-    // Keep focused row aligned near the top of the bottom 52% rows viewport
+
     const viewport = this.container?.querySelector('#home-rows-viewport');
     const rowEl = cardEl?.closest('.jellio-row-container');
     if (viewport && rowEl) {
@@ -391,7 +579,6 @@ export class HomeScreen {
       }
     }
 
-    // When focusing a Series card for prefetch, resolve its next-up episode ID (cached in a Map) instead of sending Series ID
     if (item && item.Id) {
       if (item.Type === 'Series') {
         let epId = this.seriesNextUpCache.get(item.Id);
@@ -404,13 +591,25 @@ export class HomeScreen {
             }
           } catch (_) {}
         }
-        if (epId) {
-          prefetchStreams(epId);
-        }
+        if (epId) prefetchStreams(epId);
       } else {
         prefetchStreams(item.Id);
       }
     }
+  }
+
+  openStreamPickerForItem(item) {
+    if (!item || !item.Id) return;
+    const picker = new StreamPickerOverlay({
+      item,
+      onSelectSource: (source) => {
+        if (this.options.onPlayItem) {
+          this.saveViewState();
+          this.options.onPlayItem(item, source ? source.Id : null);
+        }
+      },
+    });
+    picker.show();
   }
 
   renderRows(preserveFocus = false) {
@@ -420,7 +619,7 @@ export class HomeScreen {
     if (!rowsContainer) return;
 
     const prevFocusedId = preserveFocus
-      ? document.activeElement?.getAttribute('data-item-id')
+      ? (document.activeElement?.getAttribute('data-item-id') || this.lastFocusedItemId)
       : null;
 
     if (editBanner) {
@@ -437,7 +636,7 @@ export class HomeScreen {
       if (this.isEditMode) {
         const editRowWrap = document.createElement('div');
         editRowWrap.className = 'jellio-row-container';
-        editRowWrap.style.padding = '12px 52px';
+        editRowWrap.style.padding = '8px 52px';
         editRowWrap.innerHTML = `
           <div style="display: flex; align-items: center; justify-content: space-between; background: #1A1A1A; border: 1px solid rgba(255,255,255,0.1); border-radius: 12px; padding: 14px 20px;">
             <span style="font-size: 18px; font-weight: 600; color: ${spec.hidden ? '#808080' : '#FFFFFF'};">
@@ -449,6 +648,7 @@ export class HomeScreen {
               <button class="jellio-btn ${spec.hidden ? '' : 'jellio-btn-primary'}" data-focusable="true" data-edit-toggle="${spec.id}">
                 ${spec.hidden ? 'Show Row' : 'Hide Row'}
               </button>
+              ${spec.isCustomGenre ? `<button class="jellio-btn jellio-btn-danger" data-focusable="true" data-edit-remove-genre="${spec.genreName}">Delete Genre</button>` : ''}
             </div>
           </div>
         `;
@@ -456,6 +656,10 @@ export class HomeScreen {
         editRowWrap.querySelector('[data-edit-move="up"]').onclick = () => this.moveRow(idx, -1);
         editRowWrap.querySelector('[data-edit-move="down"]').onclick = () => this.moveRow(idx, 1);
         editRowWrap.querySelector(`[data-edit-toggle="${spec.id}"]`).onclick = () => this.toggleRowVisibility(spec.id);
+        const delGenreBtn = editRowWrap.querySelector('[data-edit-remove-genre]');
+        if (delGenreBtn) {
+          delGenreBtn.onclick = () => this.confirmDeleteCustomGenre(spec.genreName, spec.id);
+        }
         rowsContainer.appendChild(editRowWrap);
         return;
       }
@@ -467,6 +671,7 @@ export class HomeScreen {
             logoUrl: (serviceName) => getServiceLogoUrl(serviceName),
             onServiceClick: (serviceName) => {
               if (this.options.onServiceSelect) {
+                this.saveViewState();
                 this.options.onServiceSelect(serviceName);
               }
             },
@@ -480,7 +685,10 @@ export class HomeScreen {
         const comingSoonRow = renderComingSoonRow(data, {
           title: spec.title,
           onSelect: (item) => {
-            if (this.options.onItemSelect) this.options.onItemSelect(item);
+            if (this.options.onItemSelect) {
+              this.saveViewState();
+              this.options.onItemSelect(item);
+            }
           },
           onFocus: (item, cardEl) => this.handleCardFocus(item, cardEl),
           onRemoveFromComingSoon: async (item) => {
@@ -494,95 +702,131 @@ export class HomeScreen {
         return;
       }
 
-      if (typeof renderPosterRow === 'function') {
-        const rowEl = renderPosterRow(
-          { key: spec.id, title: spec.title, items: data },
-          {
-            progress: Boolean(spec.progress),
-            aspectRatio: spec.aspectRatio || CardAspectRatio.PORTRAIT,
-            imageUrl: (item, type, maxWidth) => {
-              const tag = item?.ImageTags?.[type] || item?.PrimaryImageTag || item?.BackdropImageTags?.[0] || null;
-              return getImageUrl(item?.Id, tag, type, maxWidth);
-            },
-            userImageUrl: (uid, tag) => getUserImageUrl(uid, tag, 100),
-            onSelect: (item) => {
-              if (spec.id === 'continue_watching' && this.options.onPlayItem) {
-                this.options.onPlayItem(item);
-              } else if (this.options.onItemSelect) {
-                this.options.onItemSelect(item);
+      const isWatchRow = spec.id === 'continue_watching' || spec.id === 'next_up';
+      const rowEl = renderPosterRow(
+        { key: spec.id, title: spec.title, items: data },
+        {
+          progress: Boolean(spec.progress),
+          aspectRatio: spec.aspectRatio || CardAspectRatio.PORTRAIT,
+          imageUrl: (item, type, maxWidth) => {
+            const tag = item?.ImageTags?.[type] || item?.PrimaryImageTag || item?.BackdropImageTags?.[0] || null;
+            return getImageUrl(item?.Id, tag, type, maxWidth);
+          },
+          userImageUrl: (uid, tag) => getUserImageUrl(uid, tag, 100),
+          onSelect: (item) => {
+            this.saveViewState();
+            if (isWatchRow && this.options.onPlayItem) {
+              this.options.onPlayItem(item);
+            } else if (this.options.onItemSelect) {
+              this.options.onItemSelect(item);
+            }
+          },
+          onStartOver: isWatchRow
+            ? (item) => {
+                if (this.options.onPlayItem) {
+                  this.saveViewState();
+                  this.options.onPlayItem(item, null, 0);
+                }
               }
-            },
-            onFocus: (item, cardEl) => this.handleCardFocus(item, cardEl),
-            onToggleWatchlist: async (item) => {
-              const isFav = Boolean(item?.UserData?.IsFavorite);
-              await toggleFavorite(item.Id, !isFav);
-              if (item.UserData) item.UserData.IsFavorite = !isFav;
-              const fresh = await getWatchlistItems(40).catch(() => []);
-              this.rowsData.set('watchlist', fresh);
-              this.renderRows(true);
-            },
-            onToggleWatched: async (item) => {
-              const isPlayed = Boolean(item?.UserData?.Played);
-              await setPlayed(item.Id, !isPlayed);
-              if (item.UserData) item.UserData.Played = !isPlayed;
-              this.renderRows(true);
-            },
-            onRemoveFromRow:
-              spec.id === 'continue_watching'
+            : null,
+          onChooseStream: (item) => {
+            if (item && item.Type !== 'Series' && item.Type !== 'BoxSet') {
+              this.openStreamPickerForItem(item);
+            } else if (this.options.onItemSelect) {
+              this.saveViewState();
+              this.options.onItemSelect(item);
+            }
+          },
+          onGoToDetails: (item) => {
+            if (this.options.onItemSelect) {
+              this.saveViewState();
+              this.options.onItemSelect(item);
+            }
+          },
+          onFocus: (item, cardEl) => this.handleCardFocus(item, cardEl),
+          onToggleWatchlist: async (item) => {
+            const isFav = Boolean(item?.UserData?.IsFavorite);
+            await toggleFavorite(item.Id, !isFav);
+            if (!item.UserData) item.UserData = {};
+            item.UserData.IsFavorite = !isFav;
+            const fresh = await getWatchlistItems(40).catch(() => []);
+            this.rowsData.set('watchlist', friendsRepository.withAddedBy(fresh));
+            this.renderRows(true);
+            showToast(!isFav ? 'Added to Watchlist' : 'Removed from Watchlist', 'info');
+          },
+          onToggleWatched: async (item) => {
+            const isPlayed = Boolean(item?.UserData?.Played);
+            await setPlayed(item.Id, !isPlayed);
+            if (!item.UserData) item.UserData = {};
+            item.UserData.Played = !isPlayed;
+            await this.refreshWatchRows();
+            this.renderRows(true);
+          },
+          onAddToFriendWatchlist: (item) => openFriendWatchlistModal(item),
+          removeLabel:
+            spec.id === 'continue_watching'
+              ? 'Remove from Continue Watching'
+              : spec.id === 'next_up'
+                ? 'Remove Show from Next Up'
+                : spec.isCustomGenre
+                  ? `Remove "${spec.genreName}" Row`
+                  : null,
+          onRemoveFromRow:
+            spec.id === 'continue_watching'
+              ? async (item) => {
+                  await clearResumePosition(item.Id);
+                  this.rowsData.set(
+                    'continue_watching',
+                    data.filter((i) => i.Id !== item.Id)
+                  );
+                  this.renderRows(true);
+                }
+              : spec.id === 'next_up'
                 ? async (item) => {
-                    await clearResumePosition(item.Id);
+                    if (item.SeriesId) {
+                      await hideSeriesFromNextUp(item.SeriesId);
+                    } else {
+                      await setPlayed(item.Id, true);
+                    }
                     this.rowsData.set(
-                      'continue_watching',
-                      data.filter((i) => i.Id !== item.Id)
+                      'next_up',
+                      data.filter((i) => (item.SeriesId ? i.SeriesId !== item.SeriesId : i.Id !== item.Id))
                     );
                     this.renderRows(true);
                   }
-                : spec.id === 'next_up'
-                  ? async (item) => {
-                      if (item.SeriesId) {
-                        await hideSeriesFromNextUp(item.SeriesId);
-                      } else {
-                        await setPlayed(item.Id, true);
-                      }
-                      this.rowsData.set(
-                        'next_up',
-                        data.filter((i) => i.Id !== item.Id)
-                      );
-                      this.renderRows(true);
-                    }
+                : spec.isCustomGenre
+                  ? () => this.confirmDeleteCustomGenre(spec.genreName, spec.id)
                   : null,
-          }
-        );
-        if (rowEl) rowsContainer.appendChild(rowEl);
-      } else {
-        // Fallback row builder if renderPosterRow isn't loaded yet
-        const sectionEl = document.createElement('section');
-        sectionEl.className = 'jellio-row-container';
-        sectionEl.innerHTML = `<h2 class="jellio-row-title">${spec.title}</h2>`;
-        const trackEl = document.createElement('div');
-        trackEl.className = 'jellio-row-track';
-        data.forEach((item) => {
-          const imgTag = item?.ImageTags?.Primary || item?.PrimaryImageTag;
-          const imgUrl = getImageUrl(item?.Id, imgTag, 'Primary', 300);
-          const cardEl = renderPosterCard(item, {
-            aspectRatio: CardAspectRatio.PORTRAIT,
-            imageUrl: imgUrl,
-            onSelect: (selected) => {
-              if (this.options.onItemSelect) this.options.onItemSelect(selected);
-            },
-          });
-          cardEl.addEventListener('focus', () => this.handleCardFocus(item, cardEl));
-          trackEl.appendChild(cardEl);
-        });
-        sectionEl.appendChild(trackEl);
-        rowsContainer.appendChild(sectionEl);
-      }
+        }
+      );
+      if (rowEl) rowsContainer.appendChild(rowEl);
     });
 
     if (prevFocusedId) {
       const target = rowsContainer.querySelector(`[data-item-id="${prevFocusedId}"]`);
-      if (target) focusElement(target);
+      if (target) focusElement(target, { smoothScroll: false });
     }
+  }
+
+  confirmDeleteCustomGenre(genreName, rowId) {
+    openCardDialog({
+      title: `Remove "${genreName}" Row?`,
+      actions: [
+        {
+          label: `Remove "${genreName}"`,
+          danger: true,
+          onClick: async () => {
+            const nextCustom = RecommendationPrefs.getCustomGenres().filter((g) => g !== genreName);
+            RecommendationPrefs.setCustomGenres(nextCustom);
+            this.dynamicGenreSpecs = this.dynamicGenreSpecs.filter((s) => s.id !== rowId);
+            this.rowsData.delete(rowId);
+            saveProfileRecommendations(RecommendationPrefs.getSelectedGenres(), nextCustom).catch(() => {});
+            this.renderRows(true);
+            showToast(`Removed "${genreName}" row`, 'info');
+          },
+        },
+      ],
+    });
   }
 
   moveRow(index, delta) {
@@ -610,16 +854,12 @@ export class HomeScreen {
   }
 
   destroy() {
+    this.saveViewState();
     this.isDestroyed = true;
-    this.stopWatchlistPolling();
-    if (this.showcase) {
+    this.stopWatchPolling();
+    if (this.showcase && typeof this.showcase.destroy === 'function') {
       this.showcase.destroy();
       this.showcase = null;
     }
-    if (this.topBar && typeof this.topBar.destroy === 'function') {
-      this.topBar.destroy();
-      this.topBar = null;
-    }
-    this.rowsData.clear();
   }
 }

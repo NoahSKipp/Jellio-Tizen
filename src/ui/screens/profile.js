@@ -18,6 +18,7 @@ import { friendsRepository } from '../../data/friends.js';
 import { openOnScreenKeyboard } from '../components/onScreenKeyboard.js';
 import { focusFirstIn, focusElement, pushFocusTrap, popFocusTrap } from '../../input/spatialNav.js';
 import { showAnnouncementToast } from '../overlays/toasts.js';
+import { renderErrorState } from '../components/errorState.js';
 
 export const RARITY_COLORS = Object.freeze({
   common: '#8A90A0',
@@ -53,9 +54,9 @@ export class ProfileScreen {
             <div style="position: absolute; inset: 0; background: linear-gradient(180deg, rgba(13,13,13,0.15) 0%, rgba(13,13,13,0.92) 82%, var(--jellio-bg) 100%);"></div>
 
             <div style="position: relative; z-index: 2; display: flex; align-items: flex-end; gap: 28px;">
-              <div style="position: relative; width: 104px; height: 104px; border-radius: 50%; overflow: hidden; border: 3px solid #FFFFFF; background: #222222; flex-shrink: 0;">
+              <button type="button" ${isOwner ? 'data-focusable="true" id="profile-avatar-btn"' : 'id="profile-avatar-btn" disabled'} style="position: relative; width: 104px; height: 104px; border-radius: 50%; overflow: hidden; border: 3px solid #FFFFFF; background: #222222; flex-shrink: 0; padding: 0; cursor: ${isOwner ? 'pointer' : 'default'};">
                 <img id="profile-avatar-img" src="${getUserImageUrl(this.userId, null, 240)}" alt="Avatar" style="width: 100%; height: 100%; object-fit: cover;" onerror="this.style.display='none'" />
-              </div>
+              </button>
 
               <div style="flex: 1; display: flex; flex-direction: column; gap: 8px;">
                 <h1 id="profile-username" style="font-size: 36px; font-weight: 800; color: #FFFFFF;">${session && isOwner ? session.userName : 'Profile'}</h1>
@@ -66,7 +67,7 @@ export class ProfileScreen {
                         <button class="jellio-btn" data-focusable="true" id="profile-edit-bio-btn">Edit Bio</button>
                         <button class="jellio-btn" data-focusable="true" id="profile-change-avatar-btn">Change Avatar</button>
                       </div>`
-                    : ''
+                    : `<div id="profile-friend-actions" style="display: flex; gap: 12px; margin-top: 8px;"></div>`
                 }
               </div>
             </div>
@@ -157,6 +158,10 @@ export class ProfileScreen {
     if (avatarBtn) {
       avatarBtn.onclick = () => this.openAvatarPresetModal(avatarBtn);
     }
+    const avatarCircleBtn = this.container.querySelector('#profile-avatar-btn');
+    if (avatarCircleBtn) {
+      avatarCircleBtn.onclick = () => this.openAvatarPresetModal(avatarCircleBtn);
+    }
   }
 
   async openAvatarPresetModal(triggerEl) {
@@ -233,10 +238,11 @@ export class ProfileScreen {
 
   async loadProfileData(isOwner) {
     try {
-      const [profileData, achData, friendsList] = await Promise.all([
-        getProfile(this.userId).catch(() => ({})),
+      const [profileData, achData, friendsSnap, statusRes] = await Promise.all([
+        getProfile(this.userId),
         getAchievements(this.userId).catch(() => ({ Achievements: [] })),
-        friendsRepository.list().catch(() => []),
+        friendsRepository.list().catch(() => ({ Friends: [] })),
+        !isOwner ? friendsRepository.status(this.userId).catch(() => null) : Promise.resolve(null),
       ]);
 
       if (this.isDestroyed || !this.container) return;
@@ -245,7 +251,9 @@ export class ProfileScreen {
       this.achievements = Array.isArray(achData)
         ? achData
         : (achData && (achData.Achievements || achData.achievements)) || [];
-      this.friends = Array.isArray(friendsList) ? friendsList : [];
+      this.friends = Array.isArray(friendsSnap)
+        ? friendsSnap
+        : ((friendsSnap && friendsSnap.Friends) || []);
 
       const nameEl = this.container.querySelector('#profile-username');
       const bioEl = this.container.querySelector('#profile-bio-text');
@@ -254,6 +262,10 @@ export class ProfileScreen {
       }
       if (bioEl) {
         bioEl.textContent = this.profile.Bio || this.profile.bio || 'No bio set yet.';
+      }
+
+      if (!isOwner) {
+        this.renderNonOwnerFriendActions(statusRes);
       }
 
       const stats = this.profile.Stats || this.profile.stats || {};
@@ -275,7 +287,71 @@ export class ProfileScreen {
 
       focusFirstIn(this.container);
     } catch (err) {
-      console.warn('ProfileScreen: failed loading profile', err);
+      if (this.isDestroyed || !this.container) return;
+      const scroll = this.container.querySelector('#profile-scroll-container');
+      if (scroll) {
+        scroll.innerHTML = '';
+        scroll.appendChild(renderErrorState({
+          title: 'Could not load profile',
+          detail: (err && err.message) || 'Check your connection and try again.',
+          onRetry: () => this.render(this.container, this.userId),
+        }));
+      }
+      focusFirstIn(this.container);
+    }
+  }
+
+  renderNonOwnerFriendActions(statusRes) {
+    const host = this.container && this.container.querySelector('#profile-friend-actions');
+    if (!host) return;
+    host.innerHTML = '';
+    const state = String((statusRes && (statusRes.State || statusRes.Status)) || 'none').toLowerCase();
+    const reqId = statusRes && (statusRes.RequestId || statusRes.Id || this.userId);
+
+    if (state === 'friends' || state === 'accepted') {
+      const rem = document.createElement('button');
+      rem.type = 'button';
+      rem.className = 'jellio-btn jellio-btn-secondary';
+      rem.setAttribute('data-focusable', 'true');
+      rem.textContent = 'Remove Friend';
+      rem.onclick = async () => {
+        await friendsRepository.remove(this.userId).catch(() => {});
+        this.renderNonOwnerFriendActions({ State: 'none' });
+      };
+      host.appendChild(rem);
+    } else if (state === 'incoming' || state === 'pending_incoming') {
+      const acc = document.createElement('button');
+      acc.type = 'button';
+      acc.className = 'jellio-btn jellio-btn-primary';
+      acc.setAttribute('data-focusable', 'true');
+      acc.textContent = 'Accept Request';
+      acc.onclick = async () => {
+        await friendsRepository.accept(reqId).catch(() => {});
+        this.renderNonOwnerFriendActions({ State: 'friends' });
+      };
+      host.appendChild(acc);
+    } else if (state === 'outgoing' || state === 'pending_outgoing' || state === 'pending') {
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'jellio-btn jellio-btn-secondary';
+      cancelBtn.setAttribute('data-focusable', 'true');
+      cancelBtn.textContent = 'Cancel Request';
+      cancelBtn.onclick = async () => {
+        await friendsRepository.cancel(reqId).catch(() => {});
+        this.renderNonOwnerFriendActions({ State: 'none' });
+      };
+      host.appendChild(cancelBtn);
+    } else {
+      const addBtn = document.createElement('button');
+      addBtn.type = 'button';
+      addBtn.className = 'jellio-btn jellio-btn-primary';
+      addBtn.setAttribute('data-focusable', 'true');
+      addBtn.textContent = '+ Add Friend';
+      addBtn.onclick = async () => {
+        await friendsRepository.sendRequest(this.userId).catch(() => {});
+        this.renderNonOwnerFriendActions({ State: 'outgoing' });
+      };
+      host.appendChild(addBtn);
     }
   }
 

@@ -14,6 +14,7 @@ import { getSession } from '../../data/session.js';
 import { ShowcaseHost } from '../components/showcase.js';
 import { CardAspectRatio, renderPosterRow } from '../components/posterCard.js';
 import { focusFirstIn } from '../../input/spatialNav.js';
+import { renderErrorState } from '../components/errorState.js';
 
 export const SERVICE_BRAND_COLORS = Object.freeze({
   Netflix: '#E50914',
@@ -203,7 +204,14 @@ export class ServiceScreen {
 
       focusFirstIn(rowsContainer);
     } catch (err) {
-      console.warn('ServiceScreen: failed loading catalog rows', err);
+      if (this.isDestroyed || !this.container) return;
+      rowsContainer.innerHTML = '';
+      rowsContainer.appendChild(renderErrorState({
+        title: `Could not load ${this.serviceName}`,
+        detail: (err && err.message) || 'Check your connection and try again.',
+        onRetry: () => this.loadServiceRows(),
+      }));
+      focusFirstIn(rowsContainer);
     }
   }
 

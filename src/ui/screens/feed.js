@@ -3,6 +3,7 @@ import { getFeed, getCommunityUsers, getImageUrl, getUserImageUrl } from '../../
 import { friendsRepository } from '../../data/friends.js';
 import { focusFirstIn, focusElement, pushFocusTrap, popFocusTrap } from '../../input/spatialNav.js';
 import { showAnnouncementToast } from '../overlays/toasts.js';
+import { renderErrorState } from '../components/errorState.js';
 
 export class FeedScreen {
   constructor(options = {}) {
@@ -119,20 +120,30 @@ export class FeedScreen {
   async loadFeed() {
     try {
       const [feedData, friendsState] = await Promise.all([
-        getFeed().catch(() => []),
-        friendsRepository.refresh().catch(() => ({ friends: [], incoming: [] })),
+        getFeed(),
+        friendsRepository.list(true).catch(() => ({ Friends: [], Incoming: [], Outgoing: [] })),
       ]);
 
       if (this.isDestroyed || !this.container) return;
 
       this.feedEntries = Array.isArray(feedData) ? feedData : (feedData && feedData.Entries) || [];
-      this.friendRequests = (friendsState && friendsState.incoming) || [];
+      this.friendRequests = (friendsState && friendsState.Incoming) || [];
 
       this.renderFriendRequests();
       this.renderActivities();
       focusFirstIn(this.container);
     } catch (err) {
-      console.warn('FeedScreen: failed to load feed', err);
+      if (this.isDestroyed || !this.container) return;
+      const list = this.container.querySelector('#feed-activities-list');
+      if (list) {
+        list.innerHTML = '';
+        list.appendChild(renderErrorState({
+          title: 'Could not load Activity Feed',
+          detail: (err && err.message) || 'Check your connection and try again.',
+          onRetry: () => this.loadFeed(),
+        }));
+      }
+      focusFirstIn(this.container);
     }
   }
 
@@ -150,7 +161,8 @@ export class FeedScreen {
     reqList.innerHTML = '';
 
     this.friendRequests.forEach((req) => {
-      const uid = req.UserId || req.userId;
+      const uid = req.UserId || req.userId || req.Id;
+      const reqId = req.Id || req.RequestId || uid;
       const uname = req.UserName || req.userName || 'Friend';
       const card = document.createElement('div');
       card.style.background = 'var(--jellio-bg-elevated)';
@@ -171,14 +183,14 @@ export class FeedScreen {
 
       card.querySelector(`[data-accept="${uid}"]`).onclick = async () => {
         try {
-          await friendsRepository.acceptRequest(uid);
+          await friendsRepository.accept(reqId);
           card.remove();
         } catch (_) {}
       };
 
       card.querySelector(`[data-ignore="${uid}"]`).onclick = async () => {
         try {
-          await friendsRepository.declineRequest(uid);
+          await friendsRepository.decline(reqId);
           card.remove();
         } catch (_) {}
       };

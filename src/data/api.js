@@ -2,6 +2,8 @@
 import { getSession, setSession, clearSession, cleanServerAddress, defaultSessionGuard } from './session.js';
 import { getAcceptLanguageHeader } from '../runtime/i18n.js';
 import { PlayerPrefs } from './prefs.js';
+import { recentlyPlayedFirst } from '../runtime/resumeRules.js';
+import { forgotPasswordConfigFrom } from '../runtime/forgotPassword.js';
 
 export const DEFAULT_TIMEOUT_MS = 10000;
 export const NEGOTIATION_TIMEOUT_MS = 30000;
@@ -12,13 +14,13 @@ export const SHORT_CACHE_TTL_MS = 8000;
 export const TICKS_PER_SECOND = 10000000;
 export const TICKS_PER_MS = 10000;
 
-export const ITEM_FIELDS = 'PrimaryImageAspectRatio,ProductionYear,PremiereDate,EndDate,CommunityRating,BackdropImageTags,Overview';
-export const DETAIL_FIELDS = 'Overview,Genres,Tags,People,ProductionYear,RunTimeTicks,PremiereDate,RemoteTrailers,BackdropImageTags,OfficialRating,CommunityRating,ParentBackdropItemId,ParentBackdropImageTags,Status,EndDate';
-export const SHOWCASE_FIELDS = 'Overview,Genres,ProductionYear,RunTimeTicks,PremiereDate,CommunityRating,BackdropImageTags,ParentBackdropItemId,ParentBackdropImageTags';
+export const ITEM_FIELDS = 'PrimaryImageAspectRatio,ProductionYear,PremiereDate,EndDate,CommunityRating,BackdropImageTags,Overview,ProviderIds';
+export const DETAIL_FIELDS = 'Overview,Genres,Tags,People,ProductionYear,RunTimeTicks,PremiereDate,RemoteTrailers,BackdropImageTags,OfficialRating,CommunityRating,ParentBackdropItemId,ParentBackdropImageTags,Status,EndDate,ProviderIds,MediaSources';
+export const SHOWCASE_FIELDS = 'Overview,Genres,ProductionYear,RunTimeTicks,PremiereDate,CommunityRating,BackdropImageTags,ParentBackdropItemId,ParentBackdropImageTags,ProviderIds';
 
 const CLIENT_NAME = 'Jellio Tizen';
 const DEVICE_NAME = 'Samsung Smart TV';
-const APP_VERSION = '0.85.0';
+export const APP_VERSION = '1.7.0';
 
 export class TtlCache {
   constructor() {
@@ -197,6 +199,20 @@ export async function postJson(path, body = {}, timeoutMs = DEFAULT_TIMEOUT_MS) 
   return text ? JSON.parse(text) : null;
 }
 
+export async function putJson(path, body = {}, timeoutMs = DEFAULT_TIMEOUT_MS) {
+  const res = await requestJson(
+    path,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body || {}),
+    },
+    timeoutMs
+  );
+  const text = await res.text();
+  return text ? JSON.parse(text) : null;
+}
+
 export async function deleteJson(path, timeoutMs = DEFAULT_TIMEOUT_MS) {
   const res = await requestJson(path, { method: 'DELETE' }, timeoutMs);
   const text = await res.text();
@@ -212,10 +228,70 @@ export async function authedFetch(path, options = {}, timeoutMs = DEFAULT_TIMEOU
   return fetchWithTimeout(url, fetchOptions, timeoutMs);
 }
 
+/**
+ * Validates a saved session token strictly via the `Authorization` header (never query params)
+ * against `/Users/{userId}`, retrying once on dropped connections (commit 8816c5c).
+ * Returns `{ status: 'ok' | 'expired' | 'unreachable' | 'unreadable', user, httpStatus }`.
+ */
+export async function checkSavedSession(candidateSession) {
+  const sess = candidateSession || getSession();
+  if (!sess || !sess.serverAddress || !sess.userId || !sess.accessToken) {
+    return { status: 'expired', user: null, httpStatus: 401 };
+  }
+
+  const server = cleanServerAddress(sess.serverAddress);
+  const url = `${server}/Users/${encodeURIComponent(sess.userId)}`;
+  const headers = getAuthHeaders(sess.accessToken, sess.deviceId);
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await fetchWithTimeout(url, { method: 'GET', headers }, 8000);
+      if (response.status === 401 || response.status === 403) {
+        return { status: 'expired', user: null, httpStatus: response.status };
+      }
+      if (!response.ok) {
+        return { status: 'unreadable', user: null, httpStatus: response.status };
+      }
+      try {
+        const user = await response.json();
+        if (user && user.Id) {
+          return { status: 'ok', user, httpStatus: response.status };
+        }
+        return { status: 'unreadable', user: null, httpStatus: response.status };
+      } catch (_) {
+        return { status: 'unreadable', user: null, httpStatus: response.status };
+      }
+    } catch (_) {
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 350));
+        continue;
+      }
+      return { status: 'unreachable', user: null, httpStatus: 0 };
+    }
+  }
+  return { status: 'unreachable', user: null, httpStatus: 0 };
+}
+
+defaultSessionGuard.confirmCheck = async (activeSession) => {
+  const result = await checkSavedSession(activeSession);
+  if (result.status === 'expired') return 401;
+  if (result.status === 'ok') return 200;
+  return result.httpStatus || 0;
+};
+
 // --- Server & Authentication ---
 
 export async function getPublicSystemInfo(serverAddress) {
   return getJson(resolveFullUrl('/System/Info/Public', serverAddress));
+}
+
+export async function getJellioAuthConfig(serverAddress) {
+  try {
+    const dto = await getJson(resolveFullUrl('/Jellio/auth/config', serverAddress));
+    return forgotPasswordConfigFrom(dto);
+  } catch (_) {
+    return { forgotPasswordUrl: null, emailResetEnabled: false };
+  }
 }
 
 export async function resolveServerAddress(input) {
@@ -247,11 +323,11 @@ export async function getPublicUsers(serverAddress) {
   return getJson(resolveFullUrl('/Users/Public', serverAddress));
 }
 
-export async function authenticateByName(serverAddress, username, password) {
+export async function authenticateByName(serverAddress, username, password = '') {
   const normalized = await resolveServerAddress(serverAddress);
   const res = await postJson(resolveFullUrl('/Users/AuthenticateByName', normalized), {
     Username: username,
-    Pw: password,
+    Pw: password || '',
   });
   if (res && res.AccessToken && res.User) {
     apiCache.clear();
@@ -261,6 +337,7 @@ export async function authenticateByName(serverAddress, username, password) {
       userName: res.User.Name,
       accessToken: res.AccessToken,
     });
+    defaultSessionGuard.acknowledge(res.AccessToken);
   }
   return res;
 }
@@ -503,11 +580,46 @@ export async function getItemsByIds(itemIds, fields = ITEM_FIELDS) {
   return (res && res.Items) || [];
 }
 
+export async function getSimilarItems(itemId, limit = 16) {
+  if (!itemId) return [];
+  const session = getSession();
+  const targetId = session ? session.userId : '';
+  const params = new URLSearchParams({
+    Limit: String(limit),
+    Fields: ITEM_FIELDS,
+  });
+  if (targetId) params.set('userId', targetId);
+  try {
+    const res = await getJson(`/Items/${encodeURIComponent(itemId)}/Similar?` + params.toString());
+    return (res && res.Items) || [];
+  } catch (_) {
+    return [];
+  }
+}
+
 export async function getResumeItems(limit = 20) {
   const session = getSession();
   const targetId = session ? session.userId : '';
-  const res = await getJson(`/Users/${targetId}/Items/Resume?Limit=${limit}&Fields=${encodeURIComponent(ITEM_FIELDS)}`);
-  return (res && res.Items) || [];
+  const params = new URLSearchParams({
+    Limit: String(limit),
+    MediaTypes: 'Video',
+    Fields: ITEM_FIELDS,
+  });
+  const res = await getJson(`/Users/${targetId}/Items/Resume?` + params.toString());
+  const raw = (res && res.Items) || [];
+  return recentlyPlayedFirst(raw);
+}
+
+export async function getHiddenNextUpSeries() {
+  try {
+    const res = await getJson('/Jellio/next-up-hidden');
+    if (Array.isArray(res)) return res;
+    if (res && Array.isArray(res.SeriesIds)) return res.SeriesIds;
+    if (res && Array.isArray(res.Items)) return res.Items.map((i) => i.Id || i).filter(Boolean);
+    return [];
+  } catch (_) {
+    return [];
+  }
 }
 
 export async function getNextUp(limit = 20, seriesId = null) {
@@ -516,11 +628,22 @@ export async function getNextUp(limit = 20, seriesId = null) {
   const params = new URLSearchParams({
     userId: targetId,
     Limit: String(limit),
+    enableResumable: 'false',
+    enableRewatching: 'true',
     Fields: ITEM_FIELDS,
   });
   if (seriesId) params.set('seriesId', seriesId);
-  const res = await getJson('/Shows/NextUp?' + params.toString());
-  return (res && res.Items) || [];
+  const [res, hiddenIds] = await Promise.all([
+    getJson('/Shows/NextUp?' + params.toString()),
+    seriesId ? Promise.resolve([]) : getHiddenNextUpSeries(),
+  ]);
+  const items = (res && res.Items) || [];
+  if (!hiddenIds || hiddenIds.length === 0) return items;
+  const hiddenSet = new Set(hiddenIds.map((id) => String(id).replace(/-/g, '').toLowerCase()));
+  return items.filter((item) => {
+    const sid = item && item.SeriesId ? String(item.SeriesId).replace(/-/g, '').toLowerCase() : '';
+    return !sid || !hiddenSet.has(sid);
+  });
 }
 
 export async function getSeriesNextUp(seriesId) {
@@ -531,6 +654,11 @@ export async function getSeriesNextUp(seriesId) {
 export function hideSeriesFromNextUp(seriesId) {
   apiCache.invalidatePrefix('item:');
   return postJson(`/Jellio/next-up-hidden/${seriesId}`);
+}
+
+export function unhideSeriesFromNextUp(seriesId) {
+  apiCache.invalidatePrefix('item:');
+  return deleteJson(`/Jellio/next-up-hidden/${seriesId}`);
 }
 
 export async function getSeasons(seriesId) {
@@ -1324,7 +1452,7 @@ export function getImageUrl(itemId, tag = null, imageType = 'Primary', maxWidth 
     options = tag;
     tag = options.tag || null;
     imageType = options.imageType || options.type || 'Primary';
-    maxWidth = options.maxWidth || 400;
+    maxWidth = options.maxWidth || (imageType === 'Logo' ? 1200 : 400);
   }
   if (tag && (tag.startsWith('http://') || tag.startsWith('https://'))) return tag;
   if (typeof itemId === 'string' && (itemId.startsWith('http://') || itemId.startsWith('https://'))) {
@@ -1334,9 +1462,10 @@ export function getImageUrl(itemId, tag = null, imageType = 'Primary', maxWidth 
   const server = cleanServerAddress(options.serverAddress || (session ? session.serverAddress : ''));
   const token = options.accessToken || (session ? session.accessToken : null);
 
+  const defaultQuality = imageType === 'Logo' ? 100 : 85;
   const params = new URLSearchParams({
     maxWidth: String(maxWidth),
-    quality: String(options.quality || 85),
+    quality: String(options.quality || defaultQuality),
   });
   if (tag) params.set('tag', tag);
   if (token) {
@@ -1470,4 +1599,143 @@ export async function getCatalogRow(catalog = 'trending', type = 'Movie', limit 
   }).catch(() => ({ Items: [] }));
   return fallback.Items || [];
 }
+
+// --- Additional Jellio-Plugin Endpoints (v1.0.0 - v1.7.0) ---
+
+export function getJellioSegments(itemId) {
+  if (!itemId) return Promise.resolve(null);
+  return getJson(`/Jellio/segments/${encodeURIComponent(itemId)}`).catch(() => null);
+}
+
+export function markJellioNotificationsRead(ids = null) {
+  const body = Array.isArray(ids) && ids.length ? { Ids: ids } : {};
+  return postJson('/Jellio/notifications/read', body).catch(() => {});
+}
+
+export function deleteJellioNotification(id) {
+  if (!id) return Promise.resolve();
+  return deleteJson(`/Jellio/notifications/${encodeURIComponent(id)}`).catch(() => {});
+}
+
+export function clearJellioNotifications() {
+  return deleteJson('/Jellio/notifications').catch(() => {});
+}
+
+export function ackPendingOverlay(id) {
+  if (!id) return Promise.resolve();
+  return postJson('/Jellio/overlays/ack', { Id: id }).catch(() => {});
+}
+
+export function ackPendingSound(id) {
+  if (!id) return Promise.resolve();
+  return postJson('/Jellio/sounds/ack', { Id: id }).catch(() => {});
+}
+
+export function setWatchlistAutoRemove(enabled) {
+  return postJson('/Jellio/profile/watchlist-settings', {
+    RemoveAfterWatching: Boolean(enabled),
+  }).catch(() => {});
+}
+
+export async function getGenreCounts() {
+  const res = await getJson('/Jellio/genres').catch(() => []);
+  return Array.isArray(res) ? res : (res && Array.isArray(res.Genres) ? res.Genres : []);
+}
+
+// --- Group Watch Extras (Join codes, Invites, Reactions) ---
+
+export function joinGroupWatchByCode(code) {
+  return postJson('/Jellio/group-watch/join-code', { Code: String(code || '').trim().toUpperCase() });
+}
+
+export function getGroupWatchInvites() {
+  return getJson('/Jellio/group-watch/invites').catch(() => []);
+}
+
+export function inviteToGroupWatch(groupId, userId) {
+  return postJson('/Jellio/group-watch/invite', { GroupId: groupId, UserId: userId });
+}
+
+export function declineGroupWatchInvite(inviteId) {
+  return postJson(`/Jellio/group-watch/invites/${encodeURIComponent(inviteId)}/decline`).catch(() => {});
+}
+
+export function sendGroupWatchReaction(groupId, emoji) {
+  return postJson('/Jellio/group-watch/reaction', { GroupId: groupId, Emoji: emoji }).catch(() => {});
+}
+
+// --- Ani-Sync (AniList / MyAnimeList / Kitsu / Simkl) ---
+
+export function getAniSyncSettings() {
+  return getJson('/Jellio/anisync/settings').catch(() => null);
+}
+
+export function updateAniSyncPreferences(prefs) {
+  return putJson('/Jellio/anisync/preferences', prefs || {});
+}
+
+export function connectAniSync(provider, credentials = {}) {
+  return postJson('/Jellio/anisync/connect', Object.assign({ Service: provider }, credentials));
+}
+
+export function disconnectAniSync(provider) {
+  return deleteJson(`/Jellio/anisync/disconnect?service=${encodeURIComponent(provider)}`).catch(() => {});
+}
+
+export function testAniSync(provider) {
+  return postJson('/Jellio/anisync/test', { Service: provider });
+}
+
+export function syncAniSyncNow(timeframe = 'recent', service = null) {
+  return postJson('/Jellio/anisync/sync-now', { Service: service, Limit: 10, Range: timeframe });
+}
+
+export function startSimklPin(clientId = null) {
+  return postJson('/Jellio/anisync/simkl/pin', { ClientId: clientId });
+}
+
+export function pollSimklPin(userCode, clientId = null) {
+  return postJson('/Jellio/anisync/simkl/pin/poll', { UserCode: userCode, ClientId: clientId });
+}
+
+// --- Live TV User Stream Links & QR Pairing ---
+
+export async function getStreamLinks() {
+  const res = await getJson('/Jellio/StreamLinks').catch(() => []);
+  return Array.isArray(res) ? res : (res && Array.isArray(res.Links) ? res.Links : []);
+}
+
+export function playStreamLink(linkId, entryIndex = null) {
+  const query = entryIndex != null ? `?entry=${encodeURIComponent(entryIndex)}` : '';
+  return postJson(`/Jellio/StreamLinks/${encodeURIComponent(linkId)}/play${query}`, {}, 145000);
+}
+
+export function removeStreamLink(linkId) {
+  return deleteJson(`/Jellio/StreamLinks/${encodeURIComponent(linkId)}`);
+}
+
+export function removeStreamLinkEntry(linkId, entryIndex) {
+  return deleteJson(`/Jellio/StreamLinks/${encodeURIComponent(linkId)}/entries/${encodeURIComponent(entryIndex)}`);
+}
+
+export function refreshStreamLink(linkId) {
+  return postJson(`/Jellio/StreamLinks/${encodeURIComponent(linkId)}/refresh`, {}, 145000);
+}
+
+export function createStreamPairing() {
+  return postJson('/Jellio/StreamLinks/pair');
+}
+
+export function streamPairingStatus(code) {
+  return getJson(`/Jellio/StreamLinks/pair/${encodeURIComponent(code)}`);
+}
+
+export function reportLiveChannel(channelId, ok = true, error = null) {
+  return postJson('/Jellio/LiveHealth/report', { ChannelId: channelId, Ok: Boolean(ok), Error: error }).catch(() => {});
+}
+
+export function reportStreamLinkPlay(linkId, ok = true, error = null) {
+  return postJson(`/Jellio/StreamLinks/${encodeURIComponent(linkId)}/report`, { Ok: Boolean(ok), Error: error }).catch(() => {});
+}
+
 

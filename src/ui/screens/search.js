@@ -6,12 +6,17 @@ import {
   searchMovies,
   searchSeries,
   searchFuzzy,
+  searchGenreOrCategory,
+  saveProfileRecommendations,
   getSearchSuggestions,
   prefetchStreams,
   getImageUrl,
 } from '../../data/api.js';
+import { RecommendationPrefs } from '../../data/prefs.js';
 import { expandSearchQueryVariants, identityKeys } from '../../runtime/searchNormalizer.js';
 import { CardAspectRatio, renderPosterCard } from '../components/posterCard.js';
+import { renderErrorState } from '../components/errorState.js';
+import { showToast } from '../overlays/toasts.js';
 import { focusFirstIn } from '../../input/spatialNav.js';
 
 const KEYBOARD_ROWS = [
@@ -33,6 +38,7 @@ export class SearchScreen {
     this.lastResults = { movies: [], series: [], people: [] };
     this.suggestionRows = [];
     this.correctedQuery = null;
+    this.matchedGenre = null;
     this.isDestroyed = false;
   }
 
@@ -48,6 +54,7 @@ export class SearchScreen {
             <div id="search-filter-bar" style="display: flex; gap: 10px; margin-top: 8px;"></div>
           </div>
 
+          <div id="search-genre-banner" style="display: none; margin: 0 52px 14px;"></div>
           <div id="search-correction-box" style="display: none;"></div>
 
           <div id="search-results-container" style="display: none; padding-bottom: 48px;">
@@ -76,6 +83,15 @@ export class SearchScreen {
     inputEl.addEventListener('input', (e) => {
       this.query = e.target.value;
       this.triggerSearch();
+    });
+    inputEl.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowDown' || e.keyCode === 40) {
+        const resEl = this.container.querySelector('#search-results-container');
+        if (resEl && resEl.style.display !== 'none' && focusFirstIn(resEl)) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      }
     });
 
     this.renderKeyboard();
@@ -248,6 +264,7 @@ export class SearchScreen {
         }).filter((r) => r.items.length > 0);
       } catch (_) {}
 
+      this.matchedGenre = await searchGenreOrCategory(primaryTerm).catch(() => null);
       this.suggestionRows = suggestions;
       this.displayResults(movies, series, people);
 
@@ -258,13 +275,25 @@ export class SearchScreen {
         }, 400);
       }
     } catch (err) {
-      console.warn('SearchScreen: search failed', err);
+      if (this.isDestroyed || !this.container) return;
+      const resultsContainer = this.container.querySelector('#search-results-container');
+      if (resultsContainer) {
+        resultsContainer.style.display = 'block';
+        resultsContainer.innerHTML = '';
+        resultsContainer.appendChild(renderErrorState({
+          title: 'Search failed',
+          detail: (err && err.message) || 'Check your connection and try again.',
+          onRetry: () => this.executeSearch(term),
+        }));
+        focusFirstIn(resultsContainer);
+      }
     }
   }
 
   displayResults(movies, series, people) {
     if (!this.container) return;
     const resultsContainer = this.container.querySelector('#search-results-container');
+    const genreBanner = this.container.querySelector('#search-genre-banner');
     const correctionBox = this.container.querySelector('#search-correction-box');
     const moviesSection = this.container.querySelector('#search-movies-section');
     const moviesTrack = this.container.querySelector('#search-movies-track');
@@ -275,6 +304,42 @@ export class SearchScreen {
     const suggestionsContainer = this.container.querySelector('#search-suggestions-container');
 
     resultsContainer.style.display = 'block';
+
+    const genreName = this.matchedGenre && (this.matchedGenre.Name || this.matchedGenre.Genre || (typeof this.matchedGenre === 'string' ? this.matchedGenre : null));
+    if (genreBanner) {
+      if (genreName) {
+        const pinned = RecommendationPrefs.getCustomGenres();
+        const isPinned = pinned.includes(genreName);
+        genreBanner.style.display = 'flex';
+        genreBanner.style.alignItems = 'center';
+        genreBanner.style.justifyContent = 'space-between';
+        genreBanner.style.padding = '12px 18px';
+        genreBanner.style.background = 'rgba(255,255,255,0.06)';
+        genreBanner.style.borderRadius = '12px';
+        genreBanner.innerHTML = `
+          <span style="font-size:15px;color:#fff;">Matching library genre: <strong>${this.escape(genreName)}</strong></span>
+          <button type="button" class="jellio-btn ${isPinned ? 'jellio-btn-secondary' : 'jellio-btn-primary'}" data-focusable="true" id="search-pin-genre-btn">
+            ${isPinned ? 'Pinned to Home' : `+ Add "${this.escape(genreName)}" row to Home`}
+          </button>
+        `;
+        const pinBtn = genreBanner.querySelector('#search-pin-genre-btn');
+        if (pinBtn) {
+          pinBtn.onclick = async () => {
+            const cur = RecommendationPrefs.getCustomGenres();
+            const next = cur.includes(genreName)
+              ? cur.filter((x) => x !== genreName)
+              : [...cur, genreName];
+            RecommendationPrefs.setCustomGenres(next);
+            await saveProfileRecommendations(RecommendationPrefs.getSelectedGenres(), next).catch(() => {});
+            showToast(cur.includes(genreName) ? `Removed ${genreName} from Home` : `Added ${genreName} row to Home`, 'success');
+            this.displayResults(movies, series, people);
+          };
+        }
+      } else {
+        genreBanner.style.display = 'none';
+        genreBanner.innerHTML = '';
+      }
+    }
 
     if (this.correctedQuery && correctionBox) {
       correctionBox.style.display = 'block';
